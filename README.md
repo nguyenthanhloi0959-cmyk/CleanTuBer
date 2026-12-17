@@ -14,6 +14,7 @@
 ## ⚠️ Hạn chế hiện tại
 - **Độ phân giải:** Chưa hỗ trợ độ phân giải **4K** (hiện tại giới hạn ở mức tối đa 1080p).
 - **CleanTuber Shorts:** Tính năng xem video ngắn hiện **đang gặp lỗi**, chưa ổn định và chưa khuyến khích sử dụng.
+- **Lỗi tải video:** Nếu video không phát được và gặp hiện tượng xoay vòng liên tục, bạn hãy **thoát ra và bấm vào lại video**.
 - Khuyến nghị người dùng hiện tại **chỉ nên sử dụng CleanTuber để xem video thông thường**.
 
 ## 🗺️ Lộ trình phát triển (Roadmap)
