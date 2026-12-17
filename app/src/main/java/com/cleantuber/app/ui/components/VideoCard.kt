@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -90,6 +91,18 @@ fun VideoCard(
                     )
                 }
             }
+
+            if (video.durationMs > 0L && video.resumePositionMs > 0L) {
+                LinearProgressIndicator(
+                    progress = { (video.resumePositionMs.toFloat() / video.durationMs).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = Color.White.copy(alpha = 0.45f)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -160,7 +173,25 @@ fun VideoCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (video.resumePositionMs > 0L) {
+                    Text(
+                        text = "Đã xem đến ${formatPlaybackPosition(video.resumePositionMs)}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
+}
+
+private fun formatPlaybackPosition(positionMs: Long): String {
+    val seconds = positionMs.coerceAtLeast(0L) / 1_000L
+    val hours = seconds / 3_600L
+    val minutes = seconds % 3_600L / 60L
+    val remainingSeconds = seconds % 60L
+    return if (hours > 0L) "%d:%02d:%02d".format(hours, minutes, remainingSeconds)
+    else "%d:%02d".format(minutes, remainingSeconds)
 }

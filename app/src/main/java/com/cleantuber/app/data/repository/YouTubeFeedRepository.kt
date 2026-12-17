@@ -20,7 +20,10 @@ data class FeedVideoItem(
     val durationText: String,
     val viewCountText: String,
     val publishedTimeText: String,
-    val isShort: Boolean = false
+    val isShort: Boolean = false,
+    val resumePositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val lastWatchedAtMs: Long = 0L
 )
 
 data class FeedPage(
@@ -43,14 +46,41 @@ class YouTubeFeedRepository(
         fallbackNextPage: Page? = null
     ): FeedPage = withContext(Dispatchers.IO) {
         if (authManager.hasValidSession()) {
-            val parsed = runCatching {
+            val personalized = runCatching {
                 val json = innerTubeService.browseJson("FEwhat_to_watch", continuationToken)
                 parseInnerTubeBrowseResponse(json)
             }.getOrNull()
 
-            if (parsed != null && (parsed.items.isNotEmpty() || continuationToken != null)) {
-                return@withContext parsed
+            if (continuationToken != null) {
+                return@withContext personalized
+                    ?: throw IllegalStateException("Không thể tải thêm đề xuất YouTube.")
             }
+
+            // Put recent uploads from the signed-in user's subscriptions first,
+            // while keeping personalized recommendations in the same feed.
+            val subscribed = runCatching {
+                innerTubeService.browseJson("FEsubscriptions")
+                    .let(::parseInnerTubeBrowseResponse).items
+            }.getOrDefault(emptyList())
+
+            val recommendations = personalized
+            if (recommendations != null && recommendations.items.isNotEmpty()) {
+                return@withContext recommendations.copy(
+                    items = (subscribed + recommendations.items).distinctBy { it.id }
+                )
+            }
+
+            // Authenticated home responses can be empty for some account/client combinations.
+            // Keep subscription uploads first, then fill the feed with public videos so Home
+            // remains useful and paginates instead of showing an empty state.
+            val fallback = runCatching { getTrendingFallback(fallbackNextPage) }
+                .getOrElse { error ->
+                    if (subscribed.isNotEmpty()) return@withContext FeedPage(subscribed)
+                    throw IllegalStateException("Không thể tải video đề xuất: ${error.message}", error)
+                }
+            return@withContext fallback.copy(
+                items = (subscribed + fallback.items).distinctBy { it.id }
+            )
         }
         getTrendingFallback(fallbackNextPage)
     }
@@ -127,22 +157,6 @@ class YouTubeFeedRepository(
                 nextPage = infoPage.nextPage
             )
         }
-
-    suspend fun syncSearchHistoryToYouTube(
-        queries: List<String>,
-        onProgress: (completed: Int, total: Int) -> Unit
-    ): Int = withContext(Dispatchers.IO) {
-        if (!authManager.hasValidSession()) {
-            throw IllegalStateException("Đăng nhập YouTube để đồng bộ lịch sử tìm kiếm.")
-        }
-
-        val uniqueQueries = queries.map(String::trim).filter(String::isNotBlank).distinctBy { it.lowercase() }
-        uniqueQueries.forEachIndexed { index, query ->
-            innerTubeService.searchJson(query)
-            onProgress(index + 1, uniqueQueries.size)
-        }
-        uniqueQueries.size
-    }
 
     suspend fun getSearchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
@@ -243,10 +257,13 @@ class YouTubeFeedRepository(
                 if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else ""
             }.orEmpty()
 
+        val durationSeconds = obj.optString("lengthSeconds").toLongOrNull() ?: 0L
         val durationText = extractText(obj.optJSONObject("lengthText"))
+            .ifBlank { formatDuration(durationSeconds) }
         val viewCountText = extractText(obj.optJSONObject("shortViewCountText"))
             .ifBlank { extractText(obj.optJSONObject("viewCountText")) }
         val publishedText = extractText(obj.optJSONObject("publishedTimeText"))
+        val watchedPercent = findWatchedPercent(obj.optJSONArray("thumbnailOverlays"))
 
         return FeedVideoItem(
             id = videoId,
@@ -257,7 +274,9 @@ class YouTubeFeedRepository(
             thumbnailUrl = thumbnailUrl,
             durationText = durationText,
             viewCountText = viewCountText,
-            publishedTimeText = publishedText
+            publishedTimeText = publishedText,
+            durationMs = durationSeconds * 1_000L,
+            resumePositionMs = durationSeconds * 10L * watchedPercent
         )
     }
 
@@ -274,6 +293,17 @@ class YouTubeFeedRepository(
         }
     }
 
+    private fun findWatchedPercent(overlays: JSONArray?): Long {
+        if (overlays == null) return 0L
+        for (index in 0 until overlays.length()) {
+            val renderer = overlays.optJSONObject(index)
+                ?.optJSONObject("thumbnailOverlayResumePlaybackRenderer") ?: continue
+            return renderer.optString("percentDurationWatched")
+                .toLongOrNull()?.coerceIn(0L, 100L) ?: 0L
+        }
+        return 0L
+    }
+
     private fun StreamInfoItem.toFeedVideoItem(): FeedVideoItem {
         val safeUrl = url.orEmpty()
         val videoId = VideoStreamRepository.extractVideoId(safeUrl)
@@ -286,7 +316,8 @@ class YouTubeFeedRepository(
             thumbnailUrl = thumbnails.orEmpty().maxByOrNull { it.width }?.url.orEmpty(),
             durationText = formatDuration(duration),
             viewCountText = formatViewCount(viewCount),
-            publishedTimeText = textualUploadDate.orEmpty()
+            publishedTimeText = textualUploadDate.orEmpty(),
+            durationMs = duration.coerceAtLeast(0L) * 1_000L
         )
     }
 

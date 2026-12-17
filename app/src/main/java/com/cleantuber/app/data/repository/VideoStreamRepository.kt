@@ -9,6 +9,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 
 data class VideoQualityOption(
@@ -51,6 +52,7 @@ data class VideoDetails(
     val viewCount: Long,
     val durationSeconds: Long,
     val description: String,
+    val isLive: Boolean,
     val qualityOptions: List<VideoQualityOption>,
     val audioCandidates: List<AudioStreamOption>,
     val bestAudioStream: AudioStreamOption?,
@@ -84,6 +86,8 @@ class VideoStreamRepository {
             }
             .getOrThrow()
 
+        val isLive = info.streamType == StreamType.LIVE_STREAM
+
         val videoOnlyOptions = info.videoOnlyStreams.orEmpty()
             .mapNotNull { it.toQualityOption(isVideoOnly = true) }
 
@@ -113,16 +117,23 @@ class VideoStreamRepository {
 
         // Keep ONE best stream per resolution (1080p -> 144p)
         // Prefer H.264 > VP9 > AV1; prefer muxed at <= 360p for instant single-stream playback
-        val singleStandardQualities = android10Optimal
-            .sortedWith(
-                compareByDescending<VideoQualityOption> { it.height }
-                    .thenByDescending { if (it.height <= 360 && !it.isVideoOnly) 1 else 0 }
-                    .thenByDescending { codecPriority(it.codec) }
-                    .thenByDescending { if (it.fps <= 30) 1 else 0 }
-                    .thenByDescending { it.bitrate }
-            )
-            .distinctBy { it.height }
-            .ifEmpty { listOfNotNull(hlsFallback) }
+        val singleStandardQualities = if (isLive && hlsFallback != null) {
+            // Live adaptive URLs can be short lived and require synchronized audio/video
+            // manifests. Prefer YouTube's combined HLS manifest instead of merging separate
+            // DASH tracks as we do for VOD.
+            listOf(hlsFallback)
+        } else {
+            android10Optimal
+                .sortedWith(
+                    compareByDescending<VideoQualityOption> { it.height }
+                        .thenByDescending { if (it.height <= 360 && !it.isVideoOnly) 1 else 0 }
+                        .thenByDescending { codecPriority(it.codec) }
+                        .thenByDescending { if (it.fps <= 30) 1 else 0 }
+                        .thenByDescending { it.bitrate }
+                )
+                .distinctBy { it.height }
+                .ifEmpty { listOfNotNull(hlsFallback) }
+        }
 
         val audioCandidates = buildAudioCandidates(info.audioStreams.orEmpty(), audioPreference)
 
@@ -154,6 +165,7 @@ class VideoStreamRepository {
             viewCount = info.viewCount,
             durationSeconds = info.duration,
             description = info.description?.content.orEmpty(),
+            isLive = isLive,
             qualityOptions = singleStandardQualities,
             audioCandidates = audioCandidates,
             bestAudioStream = audioCandidates.firstOrNull(),

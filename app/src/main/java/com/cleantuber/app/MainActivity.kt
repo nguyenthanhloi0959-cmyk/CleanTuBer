@@ -124,7 +124,8 @@ private fun CleanTuberRoot(
         factory = FeedViewModel.Factory(
             app.authManager,
             app.feedRepository,
-            app.searchHistoryManager
+            app.searchHistoryManager,
+            app.watchHistoryManager
         )
     )
 
@@ -179,7 +180,13 @@ private fun CleanTuberRoot(
         MainTab.entries.map { GlassNavTabItem(it, it.label, it.icon) }
     }
 
-    val playVideoAndExpand: (String) -> Unit = remember(app.playerManager) {
+    val playVideoAndExpand: (com.cleantuber.app.data.repository.FeedVideoItem) -> Unit = remember(app.playerManager) {
+        { video ->
+            app.playerManager.playVideo(video.url, resumePositionMs = video.resumePositionMs)
+            isPlayerExpanded = true
+        }
+    }
+    val playRelatedAndExpand: (String) -> Unit = remember(app.playerManager) {
         { videoUrl ->
             app.playerManager.playVideo(videoUrl)
             isPlayerExpanded = true
@@ -266,15 +273,13 @@ private fun CleanTuberRoot(
                     SearchScreen(
                         state = searchState,
                         searchHistory = searchHistory,
-                        isYouTubeSignedIn = isLoggedIn,
                         hazeState = activeHazeState,
                         bottomPadding = floatingBottomPadding,
                         onQueryChange = feedViewModel::onSearchQueryChanged,
                         onSubmitSearch = feedViewModel::submitSearch,
                         onRemoveHistoryItem = feedViewModel::removeSearchHistory,
                         onClearHistory = feedViewModel::clearSearchHistory,
-                        onSyncSearchHistory = feedViewModel::syncSearchHistoryToYouTube,
-                        onVideoClick = { item -> playVideoAndExpand(item.url) },
+                        onVideoClick = playVideoAndExpand,
                         onLoadMore = feedViewModel::loadMoreSearch,
                         onBack = closeSearch
                     )
@@ -284,7 +289,7 @@ private fun CleanTuberRoot(
                             state = homeState,
                             topPadding = floatingTopPadding,
                             bottomPadding = floatingBottomPadding,
-                            onVideoClick = { item -> playVideoAndExpand(item.url) },
+                            onVideoClick = playVideoAndExpand,
                             onRefresh = feedViewModel::refreshHome,
                             onLoadMore = feedViewModel::loadMoreHome
                         )
@@ -307,7 +312,7 @@ private fun CleanTuberRoot(
                             topPadding = floatingTopPadding,
                             bottomPadding = floatingBottomPadding,
                             onLoginClick = { showLogin = true },
-                            onVideoClick = { item -> playVideoAndExpand(item.url) },
+                            onVideoClick = playVideoAndExpand,
                             onRefresh = feedViewModel::refreshSubscriptions,
                             onLoadMore = feedViewModel::loadMoreSubscriptions
                         )
@@ -339,7 +344,7 @@ private fun CleanTuberRoot(
                             onOpenSettingsClick = { showSettings = true },
                             onLoginClick = { showLogin = true },
                             onLogoutClick = { app.authManager.logout() },
-                            onVideoClick = { item -> playVideoAndExpand(item.url) },
+                            onVideoClick = playVideoAndExpand,
                             onRefresh = feedViewModel::refreshHistory,
                             onLoadMore = feedViewModel::loadMoreHistory
                         )
@@ -384,7 +389,7 @@ private fun CleanTuberRoot(
                             isInPipMode = false,
                             onExpandChange = { isPlayerExpanded = it },
                             onEnterPip = onEnterPip,
-                            onRelatedVideoClick = playVideoAndExpand,
+                            onRelatedVideoClick = playRelatedAndExpand,
                             onChannelClick = { url ->
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                             }
@@ -416,7 +421,7 @@ private fun CleanTuberRoot(
                 isInPipMode = isInPipMode,
                 onExpandChange = { isPlayerExpanded = it },
                 onEnterPip = onEnterPip,
-                onRelatedVideoClick = playVideoAndExpand,
+                onRelatedVideoClick = playRelatedAndExpand,
                 onChannelClick = { url ->
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                 },

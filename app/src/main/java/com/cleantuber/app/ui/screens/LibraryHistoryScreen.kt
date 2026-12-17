@@ -56,9 +56,9 @@ fun LibraryHistoryScreen(
         FeedListContent(
             state = state,
             emptyMessage = if (isLoggedIn) {
-                "Chưa có lịch sử xem từ tài khoản."
+                "Chưa tìm thấy video đã xem. Lịch sử YouTube sẽ xuất hiện nếu tính năng Lịch sử xem đang bật; video xem trong CleanTuBer được lưu trên thiết bị."
             } else {
-                "Hãy đăng nhập để đồng bộ lịch sử xem YouTube của bạn."
+                "Video xem trong CleanTuBer vẫn được lưu trên thiết bị. Đăng nhập YouTube để tải thêm lịch sử tài khoản."
             },
             topContentPadding = topPadding,
             bottomContentPadding = bottomPadding,
@@ -77,7 +77,7 @@ fun LibraryHistoryScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isLoggedIn) "Tài khoản đã đồng bộ" else "Chưa đăng nhập",
+                                text = if (isLoggedIn) "Đã đăng nhập YouTube" else "Chưa đăng nhập YouTube",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onBackground
@@ -85,9 +85,9 @@ fun LibraryHistoryScreen(
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = if (isLoggedIn) {
-                                    "Lịch sử xem đang đồng bộ hai chiều với YouTube"
+                                    "Lịch sử YouTube được tải về khi làm mới. Tiến độ xem trong CleanTuBer được lưu riêng trên thiết bị."
                                 } else {
-                                    "Đăng nhập để đồng bộ Đề xuất, Đăng ký & Lịch sử"
+                                    "Đăng nhập để tải đề xuất, video từ kênh đăng ký và lịch sử YouTube."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -102,6 +102,16 @@ fun LibraryHistoryScreen(
                                 Text("Đăng nhập")
                             }
                         }
+                    }
+
+                    state.error?.takeIf { state.items.isNotEmpty() }?.let { message ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Không làm mới được dữ liệu YouTube: $message",
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -183,14 +193,12 @@ fun LibraryHistoryScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onBackground
                         )
-                        if (isLoggedIn) {
-                            IconButton(onClick = onRefresh) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Làm mới lịch sử",
-                                    tint = MaterialTheme.colorScheme.onBackground
-                                )
-                            }
+                        IconButton(onClick = onRefresh) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Làm mới lịch sử",
+                                tint = MaterialTheme.colorScheme.onBackground
+                            )
                         }
                     }
                 }

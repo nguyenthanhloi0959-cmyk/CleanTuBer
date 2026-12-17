@@ -58,14 +58,12 @@ import dev.chrisbanes.haze.HazeState
 fun SearchScreen(
     state: SearchUiState,
     searchHistory: List<String>,
-    isYouTubeSignedIn: Boolean,
     hazeState: HazeState?,
     bottomPadding: Dp,
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onRemoveHistoryItem: (String) -> Unit,
     onClearHistory: () -> Unit,
-    onSyncSearchHistory: () -> Unit,
     onVideoClick: (FeedVideoItem) -> Unit,
     onLoadMore: () -> Unit,
     onBack: () -> Unit
@@ -177,11 +175,7 @@ fun SearchScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (isYouTubeSignedIn) {
-                                "Chưa có tìm kiếm nào từ CleanTuBer. Các tìm kiếm mới sẽ được gửi đến YouTube nếu Lịch sử tìm kiếm đang bật."
-                            } else {
-                                "Lịch sử tìm kiếm được lưu trên thiết bị. Đăng nhập YouTube để gửi các tìm kiếm mới lên tài khoản."
-                            },
+                            text = "Lịch sử tìm kiếm được lưu trên thiết bị này.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -209,43 +203,15 @@ fun SearchScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        text = if (isYouTubeSignedIn) {
-                                            "Tìm kiếm mới được gửi đến YouTube khi lịch sử tài khoản đang bật"
-                                        } else {
-                                            "Đang lưu trên thiết bị này"
-                                        },
+                                        text = "Đang lưu trên thiết bị này",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(top = 2.dp)
                                     )
-                                    state.searchHistorySyncMessage?.let { message ->
-                                        Text(
-                                            text = message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.secondary,
-                                            modifier = Modifier.padding(top = 4.dp)
-                                        )
-                                    }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (isYouTubeSignedIn) {
-                                        TextButton(
-                                            onClick = onSyncSearchHistory,
-                                            enabled = !state.isSyncingSearchHistory
-                                        ) {
-                                            if (state.isSyncingSearchHistory) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(16.dp),
-                                                    strokeWidth = 2.dp
-                                                )
-                                            } else {
-                                                Text("Đồng bộ", color = MaterialTheme.colorScheme.secondary)
-                                            }
-                                        }
-                                    }
                                     TextButton(
                                         onClick = onClearHistory,
-                                        enabled = !state.isSyncingSearchHistory
                                     ) {
                                         Text(
                                             text = "Xóa tất cả",

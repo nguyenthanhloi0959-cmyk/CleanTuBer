@@ -86,10 +86,7 @@ class InnerTubeService(
         }
     }
 
-    /**
-     * Searches with the authenticated YouTube session. This lets YouTube apply the
-     * account's search-history settings while the app still keeps its own local history.
-     */
+    /** Searches YouTube results with the authenticated session. */
     suspend fun searchJson(
         query: String,
         continuation: String? = null

@@ -8,6 +8,7 @@ import com.cleantuber.app.data.repository.FeedPage
 import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.YouTubeFeedRepository
 import com.cleantuber.app.data.settings.SearchHistoryManager
+import com.cleantuber.app.data.settings.WatchHistoryManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -38,15 +39,14 @@ data class SearchUiState(
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val hasSearched: Boolean = false,
-    val error: String? = null,
-    val isSyncingSearchHistory: Boolean = false,
-    val searchHistorySyncMessage: String? = null
+    val error: String? = null
 )
 
 class FeedViewModel(
     private val authManager: AuthManager,
     private val feedRepository: YouTubeFeedRepository,
-    private val searchHistoryManager: SearchHistoryManager
+    private val searchHistoryManager: SearchHistoryManager,
+    private val watchHistoryManager: WatchHistoryManager
 ) : ViewModel() {
 
     val searchHistory: StateFlow<List<String>> = searchHistoryManager.history
@@ -69,13 +69,19 @@ class FeedViewModel(
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
     private var searchLoadMoreJob: Job? = null
-    private var searchHistorySyncJob: Job? = null
     private var searchRequestId = 0L
     private var suggestionRequestId = 0L
     private val tabJobs = mutableMapOf<MutableStateFlow<TabFeedState>, Job>()
     private val tabRequestIds = mutableMapOf<MutableStateFlow<TabFeedState>, Long>()
 
     init {
+        viewModelScope.launch {
+            watchHistoryManager.history.collectLatest { localHistory ->
+                _historyState.update { state ->
+                    state.copy(items = mergeHistory(state.items, localHistory))
+                }
+            }
+        }
         viewModelScope.launch {
             authManager.isLoggedIn.collectLatest { loggedIn ->
                 refreshHome()
@@ -84,7 +90,10 @@ class FeedViewModel(
                     refreshHistory()
                 } else {
                     _subscriptionsState.value = TabFeedState(hasLoadedOnce = true)
-                    _historyState.value = TabFeedState(hasLoadedOnce = true)
+                    _historyState.value = TabFeedState(
+                        items = watchHistoryManager.history.value,
+                        hasLoadedOnce = true
+                    )
                 }
             }
         }
@@ -148,7 +157,12 @@ class FeedViewModel(
     fun refreshHistory() = loadTabFeed(
         stateFlow = _historyState,
         isRefresh = true,
-        fetcher = { _, _ -> feedRepository.getHistoryFeed() }
+        fetcher = { continuation, _ ->
+            val remote = feedRepository.getHistoryFeed(continuation)
+            if (continuation == null) {
+                remote.copy(items = mergeHistory(remote.items, watchHistoryManager.history.value))
+            } else remote
+        }
     )
 
     fun loadMoreHistory() {
@@ -194,63 +208,13 @@ class FeedViewModel(
     }
 
     fun clearSearchHistory() {
-        searchHistorySyncJob?.cancel()
         searchHistoryManager.clearAll()
-        _searchState.update {
-            it.copy(isSyncingSearchHistory = false, searchHistorySyncMessage = null)
-        }
-    }
-
-    fun syncSearchHistoryToYouTube() {
-        if (_searchState.value.isSyncingSearchHistory) return
-        val queries = searchHistoryManager.history.value
-        if (queries.isEmpty()) return
-        if (!authManager.hasValidSession()) {
-            _searchState.update { it.copy(searchHistorySyncMessage = "Đăng nhập YouTube để đồng bộ lịch sử tìm kiếm.") }
-            return
-        }
-
-        searchHistorySyncJob?.cancel()
-        _searchState.update {
-            it.copy(isSyncingSearchHistory = true, searchHistorySyncMessage = "Đang đồng bộ 0/${queries.size}…")
-        }
-        searchHistorySyncJob = viewModelScope.launch {
-            var completed = 0
-            try {
-                val synced = feedRepository.syncSearchHistoryToYouTube(queries) { done, total ->
-                    completed = done
-                    _searchState.update {
-                        it.copy(searchHistorySyncMessage = "Đang đồng bộ $done/$total…")
-                    }
-                }
-                _searchState.update {
-                    it.copy(
-                        isSyncingSearchHistory = false,
-                        searchHistorySyncMessage = "Đã gửi $synced lượt tìm kiếm. YouTube lưu chúng nếu Lịch sử tìm kiếm đang bật."
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                _searchState.update {
-                    it.copy(
-                        isSyncingSearchHistory = false,
-                        searchHistorySyncMessage = if (completed > 0) {
-                            "Đã gửi $completed/${queries.size}. Kiểm tra kết nối rồi thử lại."
-                        } else {
-                            error.message ?: "Không thể đồng bộ lịch sử tìm kiếm."
-                        }
-                    )
-                }
-            }
-        }
     }
 
     fun resetSearchScreen() {
         suggestionJob?.cancel()
         searchJob?.cancel()
         searchLoadMoreJob?.cancel()
-        searchHistorySyncJob?.cancel()
         searchRequestId++
         suggestionRequestId++
         _searchState.value = SearchUiState()
@@ -395,11 +359,29 @@ class FeedViewModel(
     class Factory(
         private val authManager: AuthManager,
         private val feedRepository: YouTubeFeedRepository,
-        private val searchHistoryManager: SearchHistoryManager
+        private val searchHistoryManager: SearchHistoryManager,
+        private val watchHistoryManager: WatchHistoryManager
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return FeedViewModel(authManager, feedRepository, searchHistoryManager) as T
+            return FeedViewModel(authManager, feedRepository, searchHistoryManager, watchHistoryManager) as T
         }
+    }
+
+    private fun mergeHistory(
+        accountItems: List<FeedVideoItem>,
+        localItems: List<FeedVideoItem>
+    ): List<FeedVideoItem> {
+        val localById = localItems.associateBy { it.id }
+        val accountById = accountItems.associateBy { it.id }
+        val mergedLocal = localItems.map { local ->
+            accountById[local.id]?.copy(
+                resumePositionMs = local.resumePositionMs,
+                durationMs = local.durationMs.takeIf { it > 0L } ?: accountById[local.id]?.durationMs ?: 0L,
+                lastWatchedAtMs = local.lastWatchedAtMs
+            ) ?: local
+        }
+        val remainingAccount = accountItems.filterNot { it.id in localById }
+        return (mergedLocal + remainingAccount).distinctBy { it.id }
     }
 }

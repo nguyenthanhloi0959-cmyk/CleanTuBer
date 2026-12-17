@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import androidx.annotation.OptIn
@@ -14,6 +15,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -25,11 +27,10 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.cleantuber.app.data.auth.AuthManager
-import com.cleantuber.app.data.network.PlaybackTracker
 import com.cleantuber.app.data.network.YouTubeOkHttpDataSource
 import com.cleantuber.app.data.repository.AudioStreamOption
 import com.cleantuber.app.data.repository.VideoDetails
+import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.VideoQualityOption
 import com.cleantuber.app.data.repository.VideoStreamRepository
 import com.cleantuber.app.data.settings.SettingsManager
@@ -77,10 +78,9 @@ data class PlayerUiState(
 class CleanTuberPlayerManager(
     context: Context,
     private val okHttpClient: OkHttpClient,
-    private val authManager: AuthManager,
     private val streamRepository: VideoStreamRepository,
-    private val playbackTracker: PlaybackTracker,
-    private val settingsManager: SettingsManager
+    private val settingsManager: SettingsManager,
+    private val onWatchProgress: (FeedVideoItem, Long, Long) -> Unit = { _, _, _ -> }
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -88,15 +88,14 @@ class CleanTuberPlayerManager(
     private var exoPlayer: ExoPlayer? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var loadJob: Job? = null
-    private var trackingLoopJob: Job? = null
     private var progressLoopJob: Job? = null
-    private var activeTrackingSession: PlaybackTracker.TrackingSession? = null
 
     private val videoHistoryStack = ArrayDeque<String>()
     private val failedQualityIds = mutableSetOf<String>()
     private var audioCandidateIndex = 0
     private var hasRetriedExtraction = false
     private var playbackRequestId = 0L
+    private var lastLocalCheckpointAtMs = 0L
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -180,7 +179,8 @@ class CleanTuberPlayerManager(
         playVideo(nextUrl, addToHistory = true)
     }
 
-    fun playVideo(videoUrl: String, addToHistory: Boolean = true) {
+    fun playVideo(videoUrl: String, addToHistory: Boolean = true, resumePositionMs: Long = 0L) {
+        persistCurrentProgress()
         val requestId = ++playbackRequestId
         val previousUrl = _uiState.value.lastVideoUrl
         if (addToHistory && !previousUrl.isNullOrBlank() && previousUrl != videoUrl) {
@@ -189,8 +189,6 @@ class CleanTuberPlayerManager(
         }
 
         loadJob?.cancel()
-        trackingLoopJob?.cancel()
-        activeTrackingSession = null
         failedQualityIds.clear()
         audioCandidateIndex = 0
         hasRetriedExtraction = false
@@ -214,7 +212,7 @@ class CleanTuberPlayerManager(
                     errorMessage = null
                 )
             }
-            loadAndStartExtraction(videoUrl = videoUrl, resumePositionMs = 0L, requestId = requestId)
+            loadAndStartExtraction(videoUrl = videoUrl, resumePositionMs = resumePositionMs.coerceAtLeast(0L), requestId = requestId)
         }
     }
 
@@ -266,7 +264,6 @@ class CleanTuberPlayerManager(
                     positionMs = resumePositionMs,
                     playWhenReady = true
                 )
-                startWatchHistoryTracking(details.videoId)
             }.onFailure { err ->
                 Log.e(TAG, "applyStreamToPlayer failed for $videoUrl", err)
                 _uiState.update {
@@ -360,10 +357,9 @@ class CleanTuberPlayerManager(
     }
 
     fun stopAndClear() {
+        persistCurrentProgress()
         playbackRequestId++
         loadJob?.cancel()
-        trackingLoopJob?.cancel()
-        activeTrackingSession = null
         failedQualityIds.clear()
         videoHistoryStack.clear()
         exoPlayer?.stop()
@@ -383,9 +379,9 @@ class CleanTuberPlayerManager(
     }
 
     fun release() {
+        persistCurrentProgress()
         playbackRequestId++
         loadJob?.cancel()
-        trackingLoopJob?.cancel()
         progressLoopJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
@@ -433,6 +429,9 @@ class CleanTuberPlayerManager(
         val videoItem = MediaItem.Builder()
             .setMediaId(details.videoId)
             .setUri(quality.url)
+            .apply {
+                if (quality.id == "hls_auto") setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
             .setMediaMetadata(metadata)
             .build()
 
@@ -485,28 +484,6 @@ class CleanTuberPlayerManager(
         return candidates.firstOrNull { it.height <= preferredMaxHeight } ?: candidates.last()
     }
 
-    private fun startWatchHistoryTracking(videoId: String) {
-        trackingLoopJob?.cancel()
-        activeTrackingSession = null
-
-        if (!authManager.hasValidSession()) return
-
-        trackingLoopJob = scope.launch {
-            val session = playbackTracker.initTrackingSession(videoId) ?: return@launch
-            activeTrackingSession = session
-            playbackTracker.reportPlaybackStart(session)
-
-            while (isActive) {
-                delay(WATCHTIME_REPORT_INTERVAL_MS)
-                val player = exoPlayer ?: break
-                if (player.isPlaying) {
-                    val posSec = player.currentPosition / 1000.0
-                    playbackTracker.reportWatchtime(session, posSec, isPlaying = true)
-                }
-            }
-        }
-    }
-
     private fun startProgressLoop() {
         progressLoopJob?.cancel()
         progressLoopJob = scope.launch {
@@ -521,12 +498,42 @@ class CleanTuberPlayerManager(
                     if (progress != _progressState.value) {
                         _progressState.value = progress
                     }
+                    if (SystemClock.elapsedRealtime() - lastLocalCheckpointAtMs >= LOCAL_CHECKPOINT_INTERVAL_MS) {
+                        persistCurrentProgress(progress.currentPositionMs, progress.durationMs)
+                    }
                 }
                 // Avoid waking the main thread twice per second while paused or in the
                 // background. Playing progress remains smooth enough at 1 Hz.
                 delay(if (player?.isPlaying == true) 1_000L else 2_500L)
             }
         }
+    }
+
+    private fun persistCurrentProgress(
+        positionMs: Long? = null,
+        durationMs: Long? = null
+    ) {
+        val details = _uiState.value.currentVideo ?: return
+        val player = exoPlayer
+        val position = positionMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val duration = durationMs ?: player?.duration?.takeIf { it > 0L } ?: details.durationSeconds * 1_000L
+        lastLocalCheckpointAtMs = SystemClock.elapsedRealtime()
+        onWatchProgress(
+            FeedVideoItem(
+                id = details.videoId,
+                url = details.videoUrl,
+                title = details.title,
+                channelName = details.channelName,
+                channelAvatarUrl = details.channelAvatarUrl,
+                thumbnailUrl = details.thumbnailUrl,
+                durationText = com.cleantuber.app.data.repository.YouTubeFeedRepository.formatDuration(details.durationSeconds),
+                viewCountText = com.cleantuber.app.data.repository.YouTubeFeedRepository.formatViewCount(details.viewCount),
+                publishedTimeText = "",
+                durationMs = duration
+            ),
+            position,
+            duration
+        )
     }
 
     private val playerListener = object : Player.Listener {
@@ -553,11 +560,7 @@ class CleanTuberPlayerManager(
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
-            val session = activeTrackingSession ?: return
-            val posSec = (exoPlayer?.currentPosition ?: 0L) / 1000.0
-            scope.launch {
-                playbackTracker.reportWatchtime(session, posSec, isPlaying = isPlaying)
-            }
+            persistCurrentProgress()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -647,6 +650,6 @@ class CleanTuberPlayerManager(
 
     companion object {
         private const val TAG = "CleanTuberPlayer"
-        private const val WATCHTIME_REPORT_INTERVAL_MS = 25_000L
+        private const val LOCAL_CHECKPOINT_INTERVAL_MS = 5_000L
     }
 }
