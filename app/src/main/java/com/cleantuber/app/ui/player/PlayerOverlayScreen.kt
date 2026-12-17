@@ -2,6 +2,8 @@ package com.cleantuber.app.ui.player
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.OrientationEventListener
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -81,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -126,7 +129,7 @@ fun PlayerOverlayScreen(
     onExpandChange: (Boolean) -> Unit,
     onEnterPip: () -> Unit,
     onRelatedVideoClick: (String) -> Unit,
-    onChannelClick: (String) -> Unit,
+    onChannelClick: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -135,6 +138,8 @@ fun PlayerOverlayScreen(
     val exoPlayer = remember(playerManager) { playerManager.getOrCreatePlayer() }
 
     var isFullscreen by remember { mutableStateOf(false) }
+    var userLockedPortrait by remember { mutableStateOf(false) }
+    var deviceReturnedToPortrait by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showDescription by remember { mutableStateOf(false) }
@@ -143,6 +148,8 @@ fun PlayerOverlayScreen(
     var showLandscapeSuggestions by remember { mutableStateOf(false) }
     var zoomToFill by remember { mutableStateOf(false) }
     var zoomFeedbackText by remember { mutableStateOf<String?>(null) }
+    var collapseDragDistance by remember { mutableFloatStateOf(0f) }
+    val configuration = LocalConfiguration.current
 
     // Auto-hide OSD after 3.2s when playing
     LaunchedEffect(showControls, uiState.isPlaying, uiState.isLoading) {
@@ -173,18 +180,56 @@ fun PlayerOverlayScreen(
         }
     }
 
-    DisposableEffect(isExpanded, isFullscreen) {
-        val window = activity?.window
-        if (isExpanded && isFullscreen && activity != null && window != null) {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.captionBar())
+    LaunchedEffect(isExpanded, configuration.orientation, userLockedPortrait) {
+        if (isExpanded && !userLockedPortrait) {
+            isFullscreen = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
+    }
+
+    val exitFullscreenToPortrait = {
+        if (isFullscreen) {
+            userLockedPortrait = true
+            deviceReturnedToPortrait = false
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            isFullscreen = false
+            showControls = true
+        }
+    }
+    val enterFullscreen = {
+        userLockedPortrait = false
+        deviceReturnedToPortrait = false
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        isFullscreen = true
+        showControls = true
+    }
+
+    DisposableEffect(activity, userLockedPortrait) {
+        val listener = if (activity != null && userLockedPortrait) {
+            object : OrientationEventListener(activity) {
+                override fun onOrientationChanged(orientation: Int) {
+                    if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return
+                    if (orientation <= 20 || orientation >= 340 || orientation in 160..200) {
+                        deviceReturnedToPortrait = true
+                    }
+                }
+            }.also { it.enable() }
+        } else null
+        onDispose { listener?.disable() }
+    }
+
+    LaunchedEffect(userLockedPortrait, deviceReturnedToPortrait) {
+        if (userLockedPortrait && deviceReturnedToPortrait) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            userLockedPortrait = false
+            deviceReturnedToPortrait = false
+        }
+    }
+
+    DisposableEffect(activity, isExpanded) {
+        if (isExpanded) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         onDispose {
             if (activity != null) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 activity.window?.let { win ->
                     WindowCompat.getInsetsController(win, win.decorView)
                         .show(WindowInsetsCompat.Type.systemBars())
@@ -193,9 +238,21 @@ fun PlayerOverlayScreen(
         }
     }
 
+    LaunchedEffect(activity, isExpanded, isFullscreen) {
+        val window = activity?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (isExpanded && isFullscreen) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.captionBar())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
     BackHandler(enabled = isExpanded && !isInPipMode) {
         if (isFullscreen) {
-            isFullscreen = false
+            exitFullscreenToPortrait()
         } else {
             onExpandChange(false)
         }
@@ -248,7 +305,7 @@ fun PlayerOverlayScreen(
                         detectVerticalDragGestures(
                             onDragEnd = {
                                 if (dragOffsetY > 140f) {
-                                    isFullscreen = false
+                                    exitFullscreenToPortrait()
                                 } else if (dragOffsetY < -100f) {
                                     showLandscapeSuggestions = true
                                 }
@@ -355,9 +412,11 @@ fun PlayerOverlayScreen(
                         uiState = uiState,
                         isFullscreen = isFullscreen,
                         onCollapseOrExitFullscreen = {
-                            if (isFullscreen) isFullscreen = false else onExpandChange(false)
+                            if (isFullscreen) exitFullscreenToPortrait() else onExpandChange(false)
                         },
-                        onToggleFullscreen = { isFullscreen = !isFullscreen },
+                        onToggleFullscreen = {
+                            if (isFullscreen) exitFullscreenToPortrait() else enterFullscreen()
+                        },
                         onOpenQuality = { showQualitySheet = true },
                         onOpenSpeed = { showSpeedSheet = true },
                         onEnterPip = onEnterPip,
@@ -430,7 +489,7 @@ fun PlayerOverlayScreen(
                                     color = MaterialTheme.colorScheme.error
                                 )
                                 Text(
-                                    text = uiState.errorMessage,
+                                    text = uiState.errorMessage.toPlayerErrorMessage(),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -504,7 +563,7 @@ fun PlayerOverlayScreen(
                                         .fillMaxWidth()
                                         .clickable {
                                             if (details.channelUrl.isNotBlank()) {
-                                                onChannelClick(details.channelUrl)
+                                                onChannelClick(details.channelUrl, details.channelName)
                                             }
                                         },
                                     verticalAlignment = Alignment.CenterVertically
@@ -528,13 +587,7 @@ fun PlayerOverlayScreen(
                                         color = MaterialTheme.colorScheme.onBackground,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable {
-                                                if (details.channelUrl.isNotBlank()) {
-                                                    onChannelClick(details.channelUrl)
-                                                }
-                                            }
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
 
@@ -550,7 +603,7 @@ fun PlayerOverlayScreen(
                                     PlayerActionChip(
                                         icon = Icons.Default.Settings,
                                         label = uiState.selectedQuality?.label ?: "Chất lượng",
-                                        enabled = details.qualityOptions.isNotEmpty(),
+                                        enabled = (if (details.isLive) uiState.availableQualityOptions else details.qualityOptions).isNotEmpty(),
                                         onClick = { showQualitySheet = true }
                                     )
                                     PlayerActionChip(
@@ -607,6 +660,37 @@ fun PlayerOverlayScreen(
                             )
                         }
 
+                        if (details.relatedVideos.isEmpty()) {
+                            item(key = "related_loading_state") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (uiState.isRelatedLoading) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = "Đang tải video gợi ý…",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Chưa tìm thấy video gợi ý.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         itemsIndexed(
                             items = details.relatedVideos,
                             key = { index, related -> "rel_${related.id}_$index" }
@@ -617,11 +701,14 @@ fun PlayerOverlayScreen(
                                     url = related.url,
                                     title = related.title,
                                     channelName = related.channelName,
-                                    channelAvatarUrl = "",
+                                    channelAvatarUrl = related.channelAvatarUrl,
                                     thumbnailUrl = related.thumbnailUrl,
                                     durationText = YouTubeFeedRepository.formatDuration(related.durationSeconds),
                                     viewCountText = YouTubeFeedRepository.formatViewCount(related.viewCount),
-                                    publishedTimeText = ""
+                                    publishedTimeText = related.publishedTimeText,
+                                    publishedAtMillis = related.publishedAtMillis,
+                                    isLive = related.isLive,
+                                    isPremiere = related.isPremiere
                                 ),
                                 onClick = { onRelatedVideoClick(related.url) }
                             )
@@ -633,7 +720,9 @@ fun PlayerOverlayScreen(
     }
 
     if (showQualitySheet) {
-        val qualities = uiState.currentVideo?.qualityOptions.orEmpty()
+        val qualities = uiState.currentVideo?.let { details ->
+            if (details.isLive) uiState.availableQualityOptions else details.qualityOptions
+        }.orEmpty()
         ModalBottomSheet(
             onDismissRequest = { showQualitySheet = false },
             containerColor = Color.Transparent,
@@ -686,6 +775,30 @@ fun PlayerOverlayScreen(
                 )
             }
         }
+    }
+}
+
+private fun String.toPlayerErrorMessage(): String {
+    val normalized = lowercase()
+    return when {
+        "unplayable" in normalized || "contentnotavailableexception" in normalized ||
+            "this video is not available" in normalized ->
+            "Video này không khả dụng hoặc bị giới hạn khu vực/bản quyền. Bạn có thể thử lại sau."
+        "geographicrestriction" in normalized || "country" in normalized ->
+            "Video này không khả dụng tại khu vực hiện tại."
+        "agerestricted" in normalized || "age-restricted" in normalized ->
+            "Video này yêu cầu xác minh độ tuổi hoặc đăng nhập YouTube."
+        "login_required" in normalized || "login required" in normalized ->
+            "Video này yêu cầu đăng nhập YouTube để phát."
+        "403" in normalized || "forbidden" in normalized || "bad_http_status" in normalized ->
+            "Luồng phát bị từ chối hoặc đã hết hạn. Hãy thử tải lại video."
+        "timeout" in normalized || "timed out" in normalized || "quá lâu" in normalized ->
+            "Kết nối tải video quá lâu. Hãy kiểm tra mạng rồi thử lại."
+        "không lấy được luồng" in normalized || "no streams" in normalized || "null stream" in normalized ->
+            "YouTube không cung cấp luồng phát khả dụng cho video này."
+        "exception:" in normalized || normalized.startsWith("lỗi phát video:") || "player http" in normalized ->
+            "Không thể tải luồng phát video lúc này. Hãy thử lại hoặc chọn video khác."
+        else -> this
     }
 }
 
@@ -798,7 +911,9 @@ private fun YouTubePlayerOsd(
                             containerAlpha = 0.52f,
                             forceDarkOverlay = true
                         )
-                        .clickable(enabled = (uiState.currentVideo?.qualityOptions?.isNotEmpty() == true)) {
+                        .clickable(enabled = (uiState.currentVideo?.let { details ->
+                            if (details.isLive) uiState.availableQualityOptions.isNotEmpty() else details.qualityOptions.isNotEmpty()
+                        } == true)) {
                             onOpenQuality()
                         }
                         .padding(horizontal = 10.dp),
@@ -949,27 +1064,9 @@ private fun YouTubePlayerOsd(
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LandscapeQuickButton(
-                            icon = Icons.Default.Settings,
-                            label = qualityText,
-                            onClick = onOpenQuality
-                        )
-                        LandscapeQuickButton(
-                            icon = Icons.Default.Speed,
-                            label = formatSpeed(uiState.playbackSpeed),
-                            onClick = onOpenSpeed
-                        )
-                        LandscapeQuickButton(
-                            icon = Icons.Default.PictureInPictureAlt,
-                            label = "PiP",
-                            onClick = onEnterPip
-                        )
-                    }
-
                     val nextItem = uiState.currentVideo?.relatedVideos?.firstOrNull()
                     if (nextItem != null) {
                         Row(
@@ -1000,36 +1097,6 @@ private fun YouTubePlayerOsd(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun LandscapeQuickButton(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color.White.copy(alpha = 0.14f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = Color.White,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(modifier = Modifier.width(5.dp))
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
-        )
     }
 }
 

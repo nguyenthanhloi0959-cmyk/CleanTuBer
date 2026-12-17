@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.cleantuber.app.data.repository.FeedVideoItem
+import com.cleantuber.app.data.repository.YouTubeFeedRepository
 import com.cleantuber.app.ui.theme.LiquidGlassColors
 import com.cleantuber.app.ui.theme.liquidGlassCard
 
@@ -45,6 +46,7 @@ import com.cleantuber.app.ui.theme.liquidGlassCard
 fun VideoCard(
     video: FeedVideoItem,
     onClick: () -> Unit,
+    onChannelClick: (FeedVideoItem) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -110,6 +112,7 @@ fun VideoCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .clickable(enabled = video.channelBrowseId.isNotBlank()) { onChannelClick(video) }
                 .padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.Top
@@ -160,18 +163,45 @@ fun VideoCard(
 
                 val meta = listOf(
                     video.channelName,
-                    video.viewCountText,
-                    video.publishedTimeText
-                ).filter { it.isNotBlank() }.joinToString(" • ")
+                    YouTubeFeedRepository.formatViewCountText(video.viewCountText),
+                    YouTubeFeedRepository.formatPublishedTime(video.publishedTimeText, video.publishedAtMillis)
+                ).map(String::trim)
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.lowercase().replace(Regex("\\s+"), " ") }
+                    .joinToString(" • ")
 
-                if (meta.isNotBlank()) {
-                    Text(
-                        text = meta,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                if (meta.isNotBlank() || video.isLive || video.isPremiere) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                modifier = Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        val statusLabel = when {
+                            video.isLive -> "Trực tiếp"
+                            video.isPremiere -> "Công chiếu"
+                            else -> null
+                        }
+                        if (statusLabel != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = statusLabel,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color(0xFFE62117))
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
                 if (video.resumePositionMs > 0L) {
                     Text(

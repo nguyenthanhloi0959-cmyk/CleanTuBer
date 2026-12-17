@@ -57,7 +57,7 @@ class CleanTuberApp : Application() {
         NewPipe.init(downloader, Localization("vi", "VN"))
 
         innerTubeService = InnerTubeService(authManager, downloader)
-        videoStreamRepository = VideoStreamRepository()
+        videoStreamRepository = VideoStreamRepository(innerTubeService)
         feedRepository = YouTubeFeedRepository(authManager, innerTubeService)
         settingsManager = SettingsManager(this)
         searchHistoryManager = SearchHistoryManager(this)

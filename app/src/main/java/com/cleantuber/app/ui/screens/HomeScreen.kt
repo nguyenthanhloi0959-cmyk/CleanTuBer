@@ -16,6 +16,7 @@ fun HomeScreen(
     topPadding: Dp = 0.dp,
     bottomPadding: Dp,
     onVideoClick: (FeedVideoItem) -> Unit,
+    onChannelClick: (FeedVideoItem) -> Unit = {},
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit
 ) {
@@ -29,6 +30,7 @@ fun HomeScreen(
             topContentPadding = topPadding,
             bottomContentPadding = bottomPadding,
             onVideoClick = onVideoClick,
+            onChannelClick = onChannelClick,
             onLoadMore = onLoadMore,
             onRetry = onRefresh
         )

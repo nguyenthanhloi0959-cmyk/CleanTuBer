@@ -25,9 +25,10 @@ class WatchHistoryManager(context: Context) {
             durationMs = safeDuration,
             durationText = video.durationText.ifBlank { formatDuration(safeDuration) },
             resumePositionMs = positionMs.coerceAtLeast(0L).let { pos ->
-                if (safeDuration > 0L && pos >= safeDuration - COMPLETION_THRESHOLD_MS) 0L else pos
+                if (!video.isLive && safeDuration > COMPLETION_THRESHOLD_MS && pos >= safeDuration - COMPLETION_THRESHOLD_MS) 0L else pos
             },
-            lastWatchedAtMs = now
+            lastWatchedAtMs = now,
+            isCompleted = !video.isLive && safeDuration > COMPLETION_THRESHOLD_MS && positionMs >= safeDuration - COMPLETION_THRESHOLD_MS
         )
         synchronized(lock) {
             val updated = (listOf(item) + _history.value.filterNot { it.id == item.id })
@@ -44,6 +45,11 @@ class WatchHistoryManager(context: Context) {
                 val json = array.optJSONObject(i) ?: continue
                 val id = json.optString("id")
                 if (id.isBlank()) continue
+                val durationText = json.optString("durationText")
+                val publishedText = json.optString("publishedTimeText")
+                val hasFixedDuration = durationText.trim().matches(Regex("\\d{1,3}:\\d{2}(?::\\d{2})?"))
+                val elapsedUpload = listOf("trước", "ago", "đã phát trực tiếp", "streamed")
+                    .any { publishedText.contains(it, ignoreCase = true) }
                 add(
                     FeedVideoItem(
                         id = id,
@@ -52,12 +58,17 @@ class WatchHistoryManager(context: Context) {
                         channelName = json.optString("channelName"),
                         channelAvatarUrl = json.optString("channelAvatarUrl"),
                         thumbnailUrl = json.optString("thumbnailUrl"),
-                        durationText = json.optString("durationText"),
+                        durationText = durationText,
                         viewCountText = json.optString("viewCountText"),
-                        publishedTimeText = json.optString("publishedTimeText"),
+                        publishedTimeText = publishedText,
+                        publishedAtMillis = json.optLong("publishedAtMillis").coerceAtLeast(0L),
                         resumePositionMs = json.optLong("resumePositionMs").coerceAtLeast(0L),
                         durationMs = json.optLong("durationMs").coerceAtLeast(0L),
-                        lastWatchedAtMs = json.optLong("lastWatchedAtMs").coerceAtLeast(0L)
+                        lastWatchedAtMs = json.optLong("lastWatchedAtMs").coerceAtLeast(0L),
+                        isCompleted = json.optBoolean("isCompleted"),
+                        isLive = json.optBoolean("isLive") && !hasFixedDuration && !elapsedUpload,
+                        channelBrowseId = json.optString("channelBrowseId"),
+                        isPremiere = json.optBoolean("isPremiere") && !hasFixedDuration && !elapsedUpload
                     )
                 )
             }
@@ -77,9 +88,14 @@ class WatchHistoryManager(context: Context) {
                     put("durationText", item.durationText)
                     put("viewCountText", item.viewCountText)
                     put("publishedTimeText", item.publishedTimeText)
+                    put("publishedAtMillis", item.publishedAtMillis)
                     put("resumePositionMs", item.resumePositionMs)
                     put("durationMs", item.durationMs)
                     put("lastWatchedAtMs", item.lastWatchedAtMs)
+                    put("isCompleted", item.isCompleted)
+                    put("isLive", item.isLive)
+                    put("isPremiere", item.isPremiere)
+                    put("channelBrowseId", item.channelBrowseId)
                 }
             )
         }

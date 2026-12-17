@@ -1,6 +1,7 @@
 package com.cleantuber.app.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -15,7 +16,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -29,12 +29,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.painterResource
+import com.cleantuber.app.R
 import com.cleantuber.app.ui.theme.liquidGlass
+import com.cleantuber.app.ui.screens.ProfileAvatar
 import dev.chrisbanes.haze.HazeState
 
 @Composable
 fun CleanTuberTopBar(
     isLoggedIn: Boolean,
+    profileAvatar: String,
     hazeState: HazeState?,
     onSearchClick: () -> Unit,
     onAccountClick: () -> Unit,
@@ -59,20 +63,11 @@ fun CleanTuberTopBar(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 30.dp, height = 22.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(Color(0xFFFF0033)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+                Image(
+                    painter = painterResource(R.drawable.ic_cleantuber_mark),
+                    contentDescription = "CleanTuber",
+                    modifier = Modifier.size(28.dp)
+                )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = "CleanTuber",
@@ -93,12 +88,16 @@ fun CleanTuberTopBar(
                 }
                 IconButton(onClick = onAccountClick) {
                     Box(contentAlignment = Alignment.BottomEnd) {
-                        Icon(
-                            imageVector = Icons.Default.AccountCircle,
-                            contentDescription = "Tài khoản",
-                            modifier = Modifier.size(28.dp),
-                            tint = if (isLoggedIn) Color(0xFF4CA6FF) else MaterialTheme.colorScheme.onBackground
-                        )
+                        if (profileAvatar.isBlank()) {
+                            Icon(
+                                imageVector = Icons.Default.AccountCircle,
+                                contentDescription = "Tài khoản",
+                                modifier = Modifier.size(28.dp),
+                                tint = if (isLoggedIn) Color(0xFF4CA6FF) else MaterialTheme.colorScheme.onBackground
+                            )
+                        } else {
+                            ProfileAvatar(profileAvatar, Modifier.size(30.dp))
+                        }
                         if (isLoggedIn) {
                             Box(
                                 modifier = Modifier

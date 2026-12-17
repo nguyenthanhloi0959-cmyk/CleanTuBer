@@ -34,9 +34,9 @@ object LiquidGlassColors {
     val DarkAmbientVioletGlow = Color(0xFF2B1B4D)
 
     // Light palette
-    val LightCloudBackground = Color.White
+    val LightCloudBackground = Color(0xFFF6F7FA)
     val LightGlassSurface = Color(0xFFFFFFFF)
-    val LightGlassCardSurface = Color(0xFFF7F8FB)
+    val LightGlassCardSurface = Color(0xFFFFFFFF)
     val LightAmbientBlueGlow = Color(0xFF93C5FD)
     val LightAmbientVioletGlow = Color(0xFFC4B5FD)
 

@@ -21,6 +21,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -45,6 +46,7 @@ fun SettingsScreen(
     onMobileQualityChange: (VideoQualityPreference) -> Unit,
     onWifiQualityChange: (VideoQualityPreference) -> Unit,
     onAudioQualityChange: (AudioQualityPreference) -> Unit,
+    onAutoPipOnLeaveChange: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     Column(
@@ -182,6 +184,19 @@ fun SettingsScreen(
 
             // Section 4: Audio Quality
             item {
+                SettingsSectionHeader("Trình phát")
+                Column(modifier = Modifier.liquidGlassCard(RoundedCornerShape(18.dp))) {
+                    SettingsSwitchRow(
+                        title = "Tự động bật hình trong hình khi thoát app",
+                        subtitle = "Tự thu nhỏ video thành cửa sổ nổi khi bạn vuốt về màn hình chính.",
+                        checked = settings.autoPipOnLeave,
+                        onCheckedChange = onAutoPipOnLeaveChange
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+
+            item {
                 SettingsSectionHeader("Chất lượng âm thanh")
                 Column(modifier = Modifier.liquidGlassCard(RoundedCornerShape(18.dp))) {
                     SettingsRadioRow(
@@ -200,6 +215,27 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

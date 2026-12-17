@@ -50,7 +50,7 @@ fun YouTubeLoginScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Đăng nhập YouTube") },
+                title = { Text("Đăng nhập CleanTuber") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

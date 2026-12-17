@@ -65,6 +65,7 @@ fun SearchScreen(
     onRemoveHistoryItem: (String) -> Unit,
     onClearHistory: () -> Unit,
     onVideoClick: (FeedVideoItem) -> Unit,
+    onChannelClick: (FeedVideoItem) -> Unit = {},
     onLoadMore: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -316,7 +317,8 @@ fun SearchScreen(
                         }
                         VideoCard(
                             video = item,
-                            onClick = { onVideoClick(item) }
+                            onClick = { onVideoClick(item) },
+                            onChannelClick = onChannelClick
                         )
                     }
 

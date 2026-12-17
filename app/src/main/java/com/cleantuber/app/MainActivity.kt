@@ -1,14 +1,13 @@
 package com.cleantuber.app
 
 import android.content.res.Configuration
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,10 +17,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Subscriptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,27 +47,33 @@ import com.cleantuber.app.ui.components.CleanTuberTopBar
 import com.cleantuber.app.ui.components.FloatingGlassBottomBar
 import com.cleantuber.app.ui.components.GlassNavTabItem
 import com.cleantuber.app.ui.components.UpdateGlassDialog
+import com.cleantuber.app.ui.components.UnsubscribeConfirmationDialog
 import com.cleantuber.app.ui.player.PlayerOverlayScreen
 import com.cleantuber.app.ui.screens.HomeScreen
+import com.cleantuber.app.ui.screens.ChannelScreen
 import com.cleantuber.app.ui.screens.LibraryHistoryScreen
+import com.cleantuber.app.ui.screens.ProfileAvatar
 import com.cleantuber.app.ui.screens.SearchScreen
 import com.cleantuber.app.ui.screens.SettingsScreen
-import com.cleantuber.app.ui.screens.ShortsScreen
-import com.cleantuber.app.ui.screens.ShortsViewerScreen
+import com.cleantuber.app.ui.screens.channelBrowseIdFromUrl
 import com.cleantuber.app.ui.screens.SubscriptionsScreen
 import com.cleantuber.app.ui.theme.CleanTuberTheme
 import com.cleantuber.app.ui.theme.LiquidGlassBackground
 import com.cleantuber.app.ui.viewmodel.FeedViewModel
+import com.cleantuber.app.data.settings.SavedChannel
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     HOME("Trang chủ", Icons.Default.Home),
-    SHORTS("Shorts", Icons.Default.PlayCircle),
     SUBSCRIPTIONS("Kênh đăng ký", Icons.Default.Subscriptions),
     LIBRARY("Bạn", Icons.Default.Person)
 }
+
+private data class PendingUnsubscribe(val channelId: String, val title: String, val avatarUrl: String)
 
 class MainActivity : ComponentActivity() {
 
@@ -74,7 +81,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        enterPipIfPlaying()
+        val app = application as CleanTuberApp
+        if (app.settingsManager.settings.value.autoPipOnLeave) enterPipIfPlaying()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -115,6 +123,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun CleanTuberRoot(
     app: CleanTuberApp,
     isInPipMode: Boolean,
@@ -125,14 +134,14 @@ private fun CleanTuberRoot(
             app.authManager,
             app.feedRepository,
             app.searchHistoryManager,
-            app.watchHistoryManager
+            app.watchHistoryManager,
+            app.settingsManager
         )
     )
 
     val isLoggedIn by app.authManager.isLoggedIn.collectAsState()
     val playerState by app.playerManager.uiState.collectAsState()
     val homeState by feedViewModel.homeState.collectAsState()
-    val shortsState by feedViewModel.shortsState.collectAsState()
     val subscriptionsState by feedViewModel.subscriptionsState.collectAsState()
     val historyState by feedViewModel.historyState.collectAsState()
     val searchState by feedViewModel.searchState.collectAsState()
@@ -143,7 +152,10 @@ private fun CleanTuberRoot(
     var showLogin by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var isPlayerExpanded by rememberSaveable { mutableStateOf(false) }
-    var shortsViewerIndex by rememberSaveable { mutableStateOf<Int?>(null) }
+    var channelBrowseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var channelTitle by rememberSaveable { mutableStateOf("") }
+    var pendingUnsubscribe by remember { mutableStateOf<PendingUnsubscribe?>(null) }
+    val pagerState = rememberPagerState(initialPage = currentTab.ordinal, pageCount = { MainTab.entries.size })
 
     val closeSearch = {
         showSearch = false
@@ -151,9 +163,28 @@ private fun CleanTuberRoot(
     }
 
     val appSettings by app.settingsManager.settings.collectAsState()
+    val profile by app.settingsManager.profile.collectAsState()
+    val subscribedIds by app.settingsManager.subscribedChannelIds.collectAsState()
+    val savedChannels by app.settingsManager.subscribedChannels.collectAsState()
+    val pendingChannelSyncIds by app.settingsManager.pendingChannelSyncIds.collectAsState()
+    var subscriptionSnapshotLoaded by remember(isLoggedIn) { mutableStateOf(false) }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }.collectLatest { page ->
+            MainTab.entries.getOrNull(page)?.let { currentTab = it }
+        }
+    }
+
+    val selectMainTab: (MainTab) -> Unit = { tab ->
+        if (showSearch) feedViewModel.resetSearchScreen()
+        showSearch = false
+        showSettings = false
+        channelBrowseId = null
+        currentTab = tab
+    }
     val downloadState by app.apkInstaller.downloadState.collectAsState()
     var pendingUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -161,6 +192,59 @@ private fun CleanTuberRoot(
     LaunchedEffect(Unit) {
         app.updateManager.checkForUpdateSilently()?.let { info ->
             pendingUpdateInfo = info
+        }
+    }
+
+    LaunchedEffect(isLoggedIn) {
+        subscriptionSnapshotLoaded = false
+        if (isLoggedIn) {
+            try {
+                val allChannels = mutableListOf<SavedChannel>()
+                var continuation: String? = null
+                var pageCount = 0
+                do {
+                    val (page, next) = app.feedRepository.getSubscribedChannels(continuation)
+                    allChannels += page.map { SavedChannel(it.id, it.title, it.thumbnailUrl) }
+                    continuation = next
+                    pageCount++
+                } while (!continuation.isNullOrBlank() && pageCount < 50)
+                if (allChannels.isNotEmpty() || app.settingsManager.subscribedChannelIds.value.isEmpty()) {
+                    app.settingsManager.mergeRemoteSubscribedChannels(allChannels)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep the local list and allow queued local changes to retry below.
+            }
+            val accountName = try {
+                app.innerTubeService.getAccountDisplayName()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            accountName?.let { name ->
+                if (app.settingsManager.profile.value.customName.isBlank()) {
+                    app.settingsManager.setProfileName(name)
+                }
+            }
+            subscriptionSnapshotLoaded = true
+        }
+    }
+
+    LaunchedEffect(isLoggedIn, subscriptionSnapshotLoaded, pendingChannelSyncIds, subscribedIds) {
+        if (isLoggedIn && subscriptionSnapshotLoaded) {
+            pendingChannelSyncIds.toList().forEach { channelId ->
+                val succeeded = try {
+                    app.feedRepository.syncChannelSubscription(channelId, channelId in app.settingsManager.subscribedChannelIds.value)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (succeeded) app.settingsManager.markChannelSynced(channelId)
+            }
         }
     }
 
@@ -192,6 +276,13 @@ private fun CleanTuberRoot(
             isPlayerExpanded = true
         }
     }
+    val openChannelFromVideo: (com.cleantuber.app.data.repository.FeedVideoItem) -> Unit = { video ->
+        if (video.channelBrowseId.isNotBlank()) {
+            channelBrowseId = video.channelBrowseId
+            channelTitle = video.channelName.ifBlank { "Kênh YouTube" }
+            isPlayerExpanded = false
+        }
+    }
 
     BackHandler(enabled = showLogin && !isPlayerExpanded) {
         showLogin = false
@@ -201,13 +292,12 @@ private fun CleanTuberRoot(
         showSettings = false
     }
 
-    BackHandler(enabled = showSearch && !showLogin && !showSettings && !isPlayerExpanded) {
-        closeSearch()
+    BackHandler(enabled = channelBrowseId != null && !showLogin && !isPlayerExpanded) {
+        channelBrowseId = null
     }
 
-    BackHandler(enabled = shortsViewerIndex != null && !showLogin) {
-        shortsViewerIndex = null
-        app.playerManager.stopAndClear()
+    BackHandler(enabled = showSearch && !showLogin && !showSettings && !isPlayerExpanded) {
+        closeSearch()
     }
 
     LiquidGlassBackground {
@@ -231,32 +321,23 @@ private fun CleanTuberRoot(
                     .fillMaxSize()
                     .then(if (activeHazeState != null) Modifier.hazeSource(state = activeHazeState) else Modifier)
             ) {
-                if (shortsViewerIndex != null) {
-                    ShortsViewerScreen(
-                        items = shortsState.items,
-                        initialIndex = shortsViewerIndex ?: 0,
-                        hasMore = shortsState.nextPage != null,
-                        isLoadingMore = shortsState.isLoadingMore,
-                        feedError = shortsState.error,
-                        playerManager = app.playerManager,
-                        playerState = playerState,
-                        isLoggedIn = isLoggedIn,
-                        onRequireLogin = { showLogin = true },
-                        onClose = {
-                            shortsViewerIndex = null
-                            app.playerManager.stopAndClear()
-                        },
-                        onShare = { short ->
-                            runCatching {
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, "${short.title}\n${short.url}")
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Chia sẻ Short"))
+                if (channelBrowseId != null) {
+                    ChannelScreen(
+                        channelId = channelBrowseId.orEmpty(),
+                        channelTitle = channelTitle,
+                        repository = app.feedRepository,
+                        isSubscribed = channelBrowseId?.let { it in subscribedIds } == true,
+                        onSubscribeToggle = { subscribed, avatar ->
+                            val id = channelBrowseId.orEmpty()
+                            if (id.isNotBlank() && !subscribed && id in subscribedIds) {
+                                pendingUnsubscribe = PendingUnsubscribe(id, channelTitle, avatar)
+                            } else if (id.isNotBlank()) {
+                                app.settingsManager.setChannelSubscribed(id, subscribed, channelTitle, avatar)
                             }
                         },
-                        onLoadMore = feedViewModel::loadMoreShorts,
-                        onVideoSelected = { short -> app.playerManager.playVideo(short.url) }
+                        onBack = { channelBrowseId = null },
+                        onVideoClick = playVideoAndExpand,
+                        bottomPadding = floatingBottomPadding
                     )
                 } else if (showSettings) {
                     SettingsScreen(
@@ -267,6 +348,7 @@ private fun CleanTuberRoot(
                         onMobileQualityChange = app.settingsManager::setMobileVideoQuality,
                         onWifiQualityChange = app.settingsManager::setWifiVideoQuality,
                         onAudioQualityChange = app.settingsManager::setAudioQuality,
+                        onAutoPipOnLeaveChange = app.settingsManager::setAutoPipOnLeave,
                         onBack = { showSettings = false }
                     )
                 } else if (showSearch) {
@@ -280,45 +362,51 @@ private fun CleanTuberRoot(
                         onRemoveHistoryItem = feedViewModel::removeSearchHistory,
                         onClearHistory = feedViewModel::clearSearchHistory,
                         onVideoClick = playVideoAndExpand,
+                        onChannelClick = openChannelFromVideo,
                         onLoadMore = feedViewModel::loadMoreSearch,
                         onBack = closeSearch
                     )
                 } else {
-                    when (currentTab) {
+                    HorizontalPager(
+                        state = pagerState,
+                        beyondViewportPageCount = 1,
+                        modifier = Modifier.fillMaxSize()
+                    ) { page ->
+                        when (MainTab.entries.getOrElse(page) { MainTab.HOME }) {
                         MainTab.HOME -> HomeScreen(
                             state = homeState,
                             topPadding = floatingTopPadding,
                             bottomPadding = floatingBottomPadding,
                             onVideoClick = playVideoAndExpand,
+                            onChannelClick = openChannelFromVideo,
                             onRefresh = feedViewModel::refreshHome,
                             onLoadMore = feedViewModel::loadMoreHome
                         )
 
-                        MainTab.SHORTS -> ShortsScreen(
-                            state = shortsState,
-                            topPadding = floatingTopPadding,
-                            bottomPadding = floatingBottomPadding,
-                            onEnsureLoaded = feedViewModel::ensureShortsLoaded,
-                            onVideoClick = { item ->
-                                shortsViewerIndex = shortsState.items.indexOf(item).coerceAtLeast(0)
-                            },
-                            onLoadMore = feedViewModel::loadMoreShorts,
-                            onRetry = feedViewModel::refreshShorts
-                        )
-
                         MainTab.SUBSCRIPTIONS -> SubscriptionsScreen(
                             isLoggedIn = isLoggedIn,
+                            localChannels = savedChannels,
                             state = subscriptionsState,
                             topPadding = floatingTopPadding,
                             bottomPadding = floatingBottomPadding,
                             onLoginClick = { showLogin = true },
                             onVideoClick = playVideoAndExpand,
+                            onVideoChannelClick = openChannelFromVideo,
                             onRefresh = feedViewModel::refreshSubscriptions,
-                            onLoadMore = feedViewModel::loadMoreSubscriptions
+                            onLoadMore = feedViewModel::loadMoreSubscriptions,
+                            onChannelClick = { id ->
+                                if (id.startsWith("UC")) {
+                                    channelBrowseId = id
+                                    channelTitle = savedChannels.firstOrNull { it.id == id }?.title ?: id
+                                }
+                            }
                         )
 
                         MainTab.LIBRARY -> LibraryHistoryScreen(
                             isLoggedIn = isLoggedIn,
+                            profile = profile,
+                            onProfileNameChange = app.settingsManager::setProfileName,
+                            onProfileAvatarChange = app.settingsManager::setProfileAvatar,
                             state = historyState,
                             topPadding = floatingTopPadding,
                             bottomPadding = floatingBottomPadding,
@@ -345,35 +433,35 @@ private fun CleanTuberRoot(
                             onLoginClick = { showLogin = true },
                             onLogoutClick = { app.authManager.logout() },
                             onVideoClick = playVideoAndExpand,
+                            onChannelClick = openChannelFromVideo,
                             onRefresh = feedViewModel::refreshHistory,
                             onLoadMore = feedViewModel::loadMoreHistory
                         )
+                        }
                     }
                 }
             }
 
             // Floating Glass Top Bar
-            if (shortsViewerIndex == null && !showSearch && !showSettings && !isPlayerExpanded && !isInPipMode) {
+            if (!showSearch && !showSettings && channelBrowseId == null && !isPlayerExpanded && !isInPipMode) {
                 CleanTuberTopBar(
                     isLoggedIn = isLoggedIn,
+                    profileAvatar = profile.avatar,
                     hazeState = activeHazeState,
                     onSearchClick = {
                         feedViewModel.resetSearchScreen()
                         showSearch = true
                     },
                     onAccountClick = {
-                        if (isLoggedIn) {
-                            currentTab = MainTab.LIBRARY
-                        } else {
-                            showLogin = true
-                        }
+                        selectMainTab(MainTab.LIBRARY)
+                        scope.launch { pagerState.animateScrollToPage(MainTab.LIBRARY.ordinal) }
                     },
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
             }
 
             // Floating Glass Mini-Player + Floating Pill Bottom Bar stacked at bottom
-            if (shortsViewerIndex == null && !isPlayerExpanded && !isInPipMode) {
+            if (!isPlayerExpanded && !isInPipMode) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -390,29 +478,29 @@ private fun CleanTuberRoot(
                             onExpandChange = { isPlayerExpanded = it },
                             onEnterPip = onEnterPip,
                             onRelatedVideoClick = playRelatedAndExpand,
-                            onChannelClick = { url ->
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                            onChannelClick = { url, title ->
+                                channelBrowseIdFromUrl(url)?.let { id ->
+                                    channelBrowseId = id
+                                    channelTitle = title.ifBlank { "Kênh YouTube" }
+                                    isPlayerExpanded = false
+                                }
                             }
                         )
                     }
 
                     FloatingGlassBottomBar(
                         tabs = navTabs,
+                        pagerState = pagerState,
                         selectedTab = if (showSearch || showSettings) null else currentTab,
                         hazeState = activeHazeState,
-                        onSelectTab = { tab ->
-                            if (showSearch) feedViewModel.resetSearchScreen()
-                            showSearch = false
-                            showSettings = false
-                            currentTab = tab
-                        }
+                        onSelectTab = selectMainTab
                     )
                 }
             }
         }
 
         // Expanded Player or PiP full-screen overlay
-        if (shortsViewerIndex == null && hasActivePlayer && (isPlayerExpanded || isInPipMode)) {
+        if (hasActivePlayer && (isPlayerExpanded || isInPipMode)) {
             PlayerOverlayScreen(
                 playerManager = app.playerManager,
                 uiState = playerState,
@@ -422,8 +510,12 @@ private fun CleanTuberRoot(
                 onExpandChange = { isPlayerExpanded = it },
                 onEnterPip = onEnterPip,
                 onRelatedVideoClick = playRelatedAndExpand,
-                onChannelClick = { url ->
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                onChannelClick = { url, title ->
+                    channelBrowseIdFromUrl(url)?.let { id ->
+                        channelBrowseId = id
+                        channelTitle = title.ifBlank { "Kênh YouTube" }
+                        isPlayerExpanded = false
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -445,6 +537,22 @@ private fun CleanTuberRoot(
                 onDismiss = {
                     pendingUpdateInfo = null
                     app.apkInstaller.resetState()
+                }
+            )
+        }
+
+        pendingUnsubscribe?.let { pending ->
+            UnsubscribeConfirmationDialog(
+                channelTitle = pending.title,
+                onDismiss = { pendingUnsubscribe = null },
+                onConfirm = {
+                    app.settingsManager.setChannelSubscribed(
+                        pending.channelId,
+                        subscribed = false,
+                        title = pending.title,
+                        thumbnailUrl = pending.avatarUrl
+                    )
+                    pendingUnsubscribe = null
                 }
             )
         }

@@ -33,15 +33,29 @@ fun FeedListContent(
     topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     bottomContentPadding: androidx.compose.ui.unit.Dp,
     onVideoClick: (FeedVideoItem) -> Unit,
+    onChannelClick: (FeedVideoItem) -> Unit = {},
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
+    loadingMessage: String? = null,
     modifier: Modifier = Modifier,
     headerContent: (@Composable () -> Unit)? = null
 ) {
     when {
         state.isLoading && state.items.isEmpty() -> {
-            Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                modifier = modifier.fillMaxSize().padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 CircularProgressIndicator()
+                if (!loadingMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = loadingMessage,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
             }
         }
 
@@ -103,7 +117,8 @@ fun FeedListContent(
                         }
                         VideoCard(
                             video = item,
-                            onClick = { onVideoClick(item) }
+                            onClick = { onVideoClick(item) },
+                            onChannelClick = onChannelClick
                         )
                     }
 

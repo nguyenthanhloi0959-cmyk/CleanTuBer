@@ -36,6 +36,7 @@ class DownloaderImpl private constructor(
         .readTimeout(20, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
@@ -69,6 +70,9 @@ class DownloaderImpl private constructor(
                 builder.header(headerName, headerValues[0])
             }
         }
+        // Keep NewPipe's follow-up/related requests aligned with the app's vi-VN
+        // InnerTube context so YouTube does not substitute translated English titles.
+        builder.header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.6")
 
         // Only inject WEB YouTube auth headers when the request is not a non-WEB InnerTube client
         // (e.g., NewPipeExtractor's ANDROID/IOS/TV player requests use clientName != 1 and fail if
@@ -172,6 +176,14 @@ class DownloaderImpl private constructor(
         fun getPlayerUserAgent(clientParam: String?): String? {
             val key = clientParam?.uppercase()?.takeIf { it.isNotBlank() } ?: return null
             return playerClientUserAgents[key]
+        }
+
+        fun registerPlayerClientUserAgent(clientName: String, userAgent: String) {
+            val key = clientName.uppercase().takeIf { it.isNotBlank() } ?: return
+            if (userAgent.isNotBlank()) {
+                playerClientUserAgents[key] = userAgent
+                latestPlayerUserAgent = userAgent
+            }
         }
 
         @Volatile

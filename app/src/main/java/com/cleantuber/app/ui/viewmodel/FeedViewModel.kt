@@ -6,9 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.cleantuber.app.data.auth.AuthManager
 import com.cleantuber.app.data.repository.FeedPage
 import com.cleantuber.app.data.repository.FeedVideoItem
+import com.cleantuber.app.data.repository.SubscribedChannel
 import com.cleantuber.app.data.repository.YouTubeFeedRepository
 import com.cleantuber.app.data.settings.SearchHistoryManager
 import com.cleantuber.app.data.settings.WatchHistoryManager
+import com.cleantuber.app.data.settings.SettingsManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -46,16 +48,14 @@ class FeedViewModel(
     private val authManager: AuthManager,
     private val feedRepository: YouTubeFeedRepository,
     private val searchHistoryManager: SearchHistoryManager,
-    private val watchHistoryManager: WatchHistoryManager
+    private val watchHistoryManager: WatchHistoryManager,
+    private val settingsManager: SettingsManager
 ) : ViewModel() {
 
     val searchHistory: StateFlow<List<String>> = searchHistoryManager.history
 
     private val _homeState = MutableStateFlow(TabFeedState())
     val homeState: StateFlow<TabFeedState> = _homeState.asStateFlow()
-
-    private val _shortsState = MutableStateFlow(TabFeedState())
-    val shortsState: StateFlow<TabFeedState> = _shortsState.asStateFlow()
 
     private val _subscriptionsState = MutableStateFlow(TabFeedState())
     val subscriptionsState: StateFlow<TabFeedState> = _subscriptionsState.asStateFlow()
@@ -116,32 +116,12 @@ class FeedViewModel(
         )
     }
 
-    fun ensureShortsLoaded() {
-        if (!_shortsState.value.hasLoadedOnce && !_shortsState.value.isLoading) {
-            refreshShorts()
-        }
-    }
-
-    fun refreshShorts() = loadTabFeed(
-        stateFlow = _shortsState,
-        isRefresh = true,
-        fetcher = { _, _ -> feedRepository.getShortsFeed() }
-    )
-
-    fun loadMoreShorts() {
-        val current = _shortsState.value
-        if (current.isLoading || current.isLoadingMore || current.nextPage == null) return
-        loadTabFeed(
-            stateFlow = _shortsState,
-            isRefresh = false,
-            fetcher = { _, page -> feedRepository.getShortsFeed(page) }
-        )
-    }
-
     fun refreshSubscriptions() = loadTabFeed(
         stateFlow = _subscriptionsState,
         isRefresh = true,
-        fetcher = { _, _ -> feedRepository.getSubscriptionsFeed() }
+        fetcher = { _, _ ->
+            feedRepository.getSubscriptionsFeed(localChannels = localSubscribedChannels())
+        }
     )
 
     fun loadMoreSubscriptions() {
@@ -150,8 +130,12 @@ class FeedViewModel(
         loadTabFeed(
             stateFlow = _subscriptionsState,
             isRefresh = false,
-            fetcher = { cont, _ -> feedRepository.getSubscriptionsFeed(cont) }
+            fetcher = { cont, _ -> feedRepository.getSubscriptionsFeed(cont, localSubscribedChannels()) }
         )
+    }
+
+    private fun localSubscribedChannels() = settingsManager.subscribedChannels.value.map {
+        SubscribedChannel(it.id, it.title, it.thumbnailUrl)
     }
 
     fun refreshHistory() = loadTabFeed(
@@ -326,12 +310,16 @@ class FeedViewModel(
                 if (tabRequestIds[stateFlow] != requestId) return@launch
                 stateFlow.update { prev ->
                     val merged = if (isRefresh) {
-                        page.items
+                        page.items.distinctBy { it.id }
                     } else {
                         (prev.items + page.items).distinctBy { it.id }
                     }
+                    // Re-rank the complete loaded list. Ranking only the newly fetched page and
+                    // appending it left old channel clusters intact and let every page restart
+                    // with the same channel.
+                    val ordered = if (stateFlow === _homeState) rankRecommendations(merged) else merged
                     prev.copy(
-                        items = merged,
+                        items = ordered,
                         continuationToken = page.continuationToken,
                         nextPage = page.nextPage,
                         isLoading = false,
@@ -360,11 +348,12 @@ class FeedViewModel(
         private val authManager: AuthManager,
         private val feedRepository: YouTubeFeedRepository,
         private val searchHistoryManager: SearchHistoryManager,
-        private val watchHistoryManager: WatchHistoryManager
+        private val watchHistoryManager: WatchHistoryManager,
+        private val settingsManager: SettingsManager
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return FeedViewModel(authManager, feedRepository, searchHistoryManager, watchHistoryManager) as T
+            return FeedViewModel(authManager, feedRepository, searchHistoryManager, watchHistoryManager, settingsManager) as T
         }
     }
 
@@ -383,5 +372,52 @@ class FeedViewModel(
         }
         val remainingAccount = accountItems.filterNot { it.id in localById }
         return (mergedLocal + remainingAccount).distinctBy { it.id }
+    }
+
+    private fun rankRecommendations(items: List<FeedVideoItem>): List<FeedVideoItem> {
+        if (items.isEmpty()) return items
+        val history = watchHistoryManager.history.value
+        val completedIds = history.filter { it.isCompleted }.mapTo(hashSetOf()) { it.id }
+        val watchCounts = history.asSequence()
+            .map { it.channelBrowseId }
+            .filter(String::isNotBlank)
+            .groupingBy { it }
+            .eachCount()
+        val subscribed = settingsManager.subscribedChannelIds.value
+        val filtered = items.asSequence()
+            .filterNot { it.isShort || it.url.contains("/shorts/", ignoreCase = true) }
+            .filterNot { it.isCompleted || it.id in completedIds }
+            .distinctBy { it.id }
+            .toList()
+        fun channelKey(video: FeedVideoItem): String = video.channelBrowseId.trim()
+            .takeIf(String::isNotBlank)
+            ?: video.channelName.trim().lowercase().takeIf(String::isNotBlank)
+            ?: "video:${video.id}"
+
+        fun channelScore(video: FeedVideoItem): Int =
+            (if (video.channelBrowseId in subscribed) 100 else 0) +
+                (watchCounts[video.channelBrowseId] ?: 0) * 12 +
+                (if (video.isLive) 2 else 0)
+
+        // Preserve each channel's internal recommendation order, but take one item from each
+        // channel per pass. This keeps personalized/subscribed channels relevant without letting
+        // a single high-scoring channel occupy a long uninterrupted block.
+        val grouped = linkedMapOf<String, MutableList<FeedVideoItem>>()
+        filtered.forEach { video -> grouped.getOrPut(channelKey(video)) { mutableListOf() }.add(video) }
+        val channelOrder = grouped.keys.sortedWith(
+            compareByDescending<String> { key -> grouped[key]?.maxOfOrNull(::channelScore) ?: 0 }
+                .thenBy { key -> filtered.indexOfFirst { channelKey(it) == key } }
+        )
+        val queues = channelOrder.associateWithTo(linkedMapOf()) { key -> ArrayDeque(grouped.getValue(key)) }
+        val diversified = ArrayList<FeedVideoItem>(filtered.size)
+        while (queues.isNotEmpty()) {
+            val iterator = queues.entries.iterator()
+            while (iterator.hasNext()) {
+                val queue = iterator.next().value
+                diversified += queue.removeFirst()
+                if (queue.isEmpty()) iterator.remove()
+            }
+        }
+        return diversified
     }
 }

@@ -35,18 +35,18 @@ private val CleanTuberLightScheme = lightColorScheme(
     onPrimary = Color.White,
     secondary = Color(0xFF1976D2),
     onSecondary = Color.White,
-    background = Color.White,
+    background = Color(0xFFF6F7FA),
     onBackground = Color(0xFF11141C),
     surface = Color.White,
     onSurface = Color(0xFF11141C),
-    surfaceVariant = Color(0xFFF4F6FA),
+    surfaceVariant = Color(0xFFEEF1F6),
     onSurfaceVariant = Color(0xFF515B70),
     outline = Color(0xFFD5DAE4)
 )
 
 @Composable
 fun CleanTuberTheme(
-    themeMode: AppThemeMode = AppThemeMode.DARK,
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     content: @Composable () -> Unit
 ) {
     val isDark = when (themeMode) {
