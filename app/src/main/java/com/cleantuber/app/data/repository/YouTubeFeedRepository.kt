@@ -84,8 +84,30 @@ class YouTubeFeedRepository(
         }
     }
 
-    suspend fun searchVideos(query: String, nextPage: Page? = null): FeedPage =
-        withContext(Dispatchers.IO) {
+    suspend fun searchVideos(
+        query: String,
+        nextPage: Page? = null,
+        continuationToken: String? = null
+    ): FeedPage = withContext(Dispatchers.IO) {
+            if (authManager.hasValidSession() && nextPage == null) {
+                val accountSearch = runCatching {
+                    innerTubeService.searchJson(query, continuationToken)
+                        .let(::parseInnerTubeBrowseResponse)
+                }.getOrNull()
+
+                if (accountSearch != null &&
+                    (accountSearch.items.isNotEmpty() || accountSearch.continuationToken != null)
+                ) {
+                    return@withContext accountSearch
+                }
+
+                // A continuation belongs to the authenticated result set. Do not restart
+                // the search from page one if that continuation request fails.
+                if (!continuationToken.isNullOrBlank()) {
+                    throw IllegalStateException("Không thể tải thêm kết quả tìm kiếm từ YouTube.")
+                }
+            }
+
             val service = NewPipe.getService(YOUTUBE_SERVICE_ID)
             val extractor = service.getSearchExtractor(query)
             val infoPage = if (nextPage == null) {
@@ -105,6 +127,22 @@ class YouTubeFeedRepository(
                 nextPage = infoPage.nextPage
             )
         }
+
+    suspend fun syncSearchHistoryToYouTube(
+        queries: List<String>,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
+        if (!authManager.hasValidSession()) {
+            throw IllegalStateException("Đăng nhập YouTube để đồng bộ lịch sử tìm kiếm.")
+        }
+
+        val uniqueQueries = queries.map(String::trim).filter(String::isNotBlank).distinctBy { it.lowercase() }
+        uniqueQueries.forEachIndexed { index, query ->
+            innerTubeService.searchJson(query)
+            onProgress(index + 1, uniqueQueries.size)
+        }
+        uniqueQueries.size
+    }
 
     suspend fun getSearchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()

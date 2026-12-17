@@ -34,9 +34,9 @@ object LiquidGlassColors {
     val DarkAmbientVioletGlow = Color(0xFF2B1B4D)
 
     // Light palette
-    val LightCloudBackground = Color(0xFFF4F6FB)
+    val LightCloudBackground = Color.White
     val LightGlassSurface = Color(0xFFFFFFFF)
-    val LightGlassCardSurface = Color(0xFFFFFFFF)
+    val LightGlassCardSurface = Color(0xFFF7F8FB)
     val LightAmbientBlueGlow = Color(0xFF93C5FD)
     val LightAmbientVioletGlow = Color(0xFFC4B5FD)
 
@@ -89,7 +89,7 @@ fun Modifier.liquidGlass(
 ): Modifier = composed {
     val isDark = forceDarkOverlay || LocalIsDarkTheme.current
     val baseColor = if (isDark) LiquidGlassColors.DarkGlassSurface else LiquidGlassColors.LightGlassSurface
-    val alpha = containerAlpha ?: if (isDark) 0.68f else 0.78f
+    val alpha = containerAlpha ?: if (isDark) 0.68f else 0.94f
     val borderBrush = if (isDark) {
         LiquidGlassColors.DarkSpecularBorderBrush
     } else {
@@ -127,7 +127,7 @@ fun Modifier.liquidGlassCard(
     val bgColor = if (isDark) {
         LiquidGlassColors.DarkGlassCardSurface.copy(alpha = 0.86f)
     } else {
-        LiquidGlassColors.LightGlassCardSurface.copy(alpha = 0.92f)
+        LiquidGlassColors.LightGlassCardSurface
     }
     val borderBrush = if (isDark) {
         LiquidGlassColors.DarkSubtleCardBorderBrush
@@ -159,12 +159,12 @@ fun LiquidGlassBackground(
     val glow1 = if (isDark) {
         LiquidGlassColors.DarkAmbientBlueGlow.copy(alpha = 0.32f)
     } else {
-        LiquidGlassColors.LightAmbientBlueGlow.copy(alpha = 0.35f)
+        LiquidGlassColors.LightAmbientBlueGlow.copy(alpha = 0.10f)
     }
     val glow2 = if (isDark) {
         LiquidGlassColors.DarkAmbientVioletGlow.copy(alpha = 0.26f)
     } else {
-        LiquidGlassColors.LightAmbientVioletGlow.copy(alpha = 0.28f)
+        LiquidGlassColors.LightAmbientVioletGlow.copy(alpha = 0.05f)
     }
     val contentColor = if (forceDark) Color(0xFFF1F4FA) else MaterialTheme.colorScheme.onBackground
 

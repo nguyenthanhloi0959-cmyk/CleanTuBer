@@ -266,12 +266,14 @@ private fun CleanTuberRoot(
                     SearchScreen(
                         state = searchState,
                         searchHistory = searchHistory,
+                        isYouTubeSignedIn = isLoggedIn,
                         hazeState = activeHazeState,
                         bottomPadding = floatingBottomPadding,
                         onQueryChange = feedViewModel::onSearchQueryChanged,
                         onSubmitSearch = feedViewModel::submitSearch,
                         onRemoveHistoryItem = feedViewModel::removeSearchHistory,
                         onClearHistory = feedViewModel::clearSearchHistory,
+                        onSyncSearchHistory = feedViewModel::syncSearchHistoryToYouTube,
                         onVideoClick = { item -> playVideoAndExpand(item.url) },
                         onLoadMore = feedViewModel::loadMoreSearch,
                         onBack = closeSearch

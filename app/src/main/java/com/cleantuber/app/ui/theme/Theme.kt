@@ -35,13 +35,13 @@ private val CleanTuberLightScheme = lightColorScheme(
     onPrimary = Color.White,
     secondary = Color(0xFF1976D2),
     onSecondary = Color.White,
-    background = Color(0xFFF4F6FB),
+    background = Color.White,
     onBackground = Color(0xFF11141C),
-    surface = Color(0xFFF4F6FB),
+    surface = Color.White,
     onSurface = Color(0xFF11141C),
-    surfaceVariant = Color(0xFFFFFFFF),
-    onSurfaceVariant = Color(0xFF5A6378),
-    outline = Color(0xFFD0D7E5)
+    surfaceVariant = Color(0xFFF4F6FA),
+    onSurfaceVariant = Color(0xFF515B70),
+    outline = Color(0xFFD5DAE4)
 )
 
 @Composable

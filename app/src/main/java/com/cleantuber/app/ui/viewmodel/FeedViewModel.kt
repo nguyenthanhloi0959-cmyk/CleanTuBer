@@ -34,10 +34,13 @@ data class SearchUiState(
     val suggestions: List<String> = emptyList(),
     val items: List<FeedVideoItem> = emptyList(),
     val nextPage: Page? = null,
+    val continuationToken: String? = null,
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val hasSearched: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val isSyncingSearchHistory: Boolean = false,
+    val searchHistorySyncMessage: String? = null
 )
 
 class FeedViewModel(
@@ -66,6 +69,7 @@ class FeedViewModel(
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
     private var searchLoadMoreJob: Job? = null
+    private var searchHistorySyncJob: Job? = null
     private var searchRequestId = 0L
     private var suggestionRequestId = 0L
     private val tabJobs = mutableMapOf<MutableStateFlow<TabFeedState>, Job>()
@@ -190,13 +194,63 @@ class FeedViewModel(
     }
 
     fun clearSearchHistory() {
+        searchHistorySyncJob?.cancel()
         searchHistoryManager.clearAll()
+        _searchState.update {
+            it.copy(isSyncingSearchHistory = false, searchHistorySyncMessage = null)
+        }
+    }
+
+    fun syncSearchHistoryToYouTube() {
+        if (_searchState.value.isSyncingSearchHistory) return
+        val queries = searchHistoryManager.history.value
+        if (queries.isEmpty()) return
+        if (!authManager.hasValidSession()) {
+            _searchState.update { it.copy(searchHistorySyncMessage = "Đăng nhập YouTube để đồng bộ lịch sử tìm kiếm.") }
+            return
+        }
+
+        searchHistorySyncJob?.cancel()
+        _searchState.update {
+            it.copy(isSyncingSearchHistory = true, searchHistorySyncMessage = "Đang đồng bộ 0/${queries.size}…")
+        }
+        searchHistorySyncJob = viewModelScope.launch {
+            var completed = 0
+            try {
+                val synced = feedRepository.syncSearchHistoryToYouTube(queries) { done, total ->
+                    completed = done
+                    _searchState.update {
+                        it.copy(searchHistorySyncMessage = "Đang đồng bộ $done/$total…")
+                    }
+                }
+                _searchState.update {
+                    it.copy(
+                        isSyncingSearchHistory = false,
+                        searchHistorySyncMessage = "Đã gửi $synced lượt tìm kiếm. YouTube lưu chúng nếu Lịch sử tìm kiếm đang bật."
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _searchState.update {
+                    it.copy(
+                        isSyncingSearchHistory = false,
+                        searchHistorySyncMessage = if (completed > 0) {
+                            "Đã gửi $completed/${queries.size}. Kiểm tra kết nối rồi thử lại."
+                        } else {
+                            error.message ?: "Không thể đồng bộ lịch sử tìm kiếm."
+                        }
+                    )
+                }
+            }
+        }
     }
 
     fun resetSearchScreen() {
         suggestionJob?.cancel()
         searchJob?.cancel()
         searchLoadMoreJob?.cancel()
+        searchHistorySyncJob?.cancel()
         searchRequestId++
         suggestionRequestId++
         _searchState.value = SearchUiState()
@@ -229,6 +283,7 @@ class FeedViewModel(
                     it.copy(
                         items = page.items,
                         nextPage = page.nextPage,
+                        continuationToken = page.continuationToken,
                         isLoading = false,
                         error = null
                     )
@@ -249,17 +304,24 @@ class FeedViewModel(
 
     fun loadMoreSearch() {
         val current = _searchState.value
-        if (current.isLoading || current.isLoadingMore || current.nextPage == null) return
+        if (current.isLoading || current.isLoadingMore ||
+            (current.nextPage == null && current.continuationToken == null)
+        ) return
         val requestId = searchRequestId
         _searchState.update { it.copy(isLoadingMore = true) }
         searchLoadMoreJob = viewModelScope.launch {
             try {
-                val page = feedRepository.searchVideos(current.query, current.nextPage)
+                val page = feedRepository.searchVideos(
+                    current.query,
+                    current.nextPage,
+                    current.continuationToken
+                )
                 if (requestId != searchRequestId || _searchState.value.query != current.query) return@launch
                 _searchState.update {
                     it.copy(
                         items = (it.items + page.items).distinctBy { item -> item.id },
                         nextPage = page.nextPage,
+                        continuationToken = page.continuationToken,
                         isLoadingMore = false
                     )
                 }
