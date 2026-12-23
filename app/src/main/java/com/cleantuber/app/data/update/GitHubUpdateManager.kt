@@ -22,6 +22,7 @@ data class GitHubReleaseDto(
     @SerializedName("tag_name") val tagName: String = "",
     @SerializedName("name") val name: String? = null,
     @SerializedName("body") val body: String? = null,
+    @SerializedName("html_url") val htmlUrl: String = "",
     @SerializedName("assets") val assets: List<GitHubAssetDto> = emptyList()
 )
 
@@ -31,7 +32,8 @@ data class AppUpdateInfo(
     val changelog: String,
     val apkName: String,
     val apkSizeBytes: Long,
-    val apkDownloadUrl: String
+    val apkDownloadUrl: String,
+    val releasePageUrl: String
 )
 
 sealed interface UpdateCheckResult {
@@ -98,6 +100,10 @@ class GitHubUpdateManager(okHttpClient: OkHttpClient) {
                 "Bản phát hành v$remoteVersion chưa có tệp APK đính kèm."
             )
 
+            val releasePageUrl = release.htmlUrl
+                .takeIf { it.startsWith("https://github.com/", ignoreCase = true) }
+                ?: "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/tag/${release.tagName}"
+
             UpdateCheckResult.UpdateAvailable(
                 AppUpdateInfo(
                     versionName = remoteVersion,
@@ -106,7 +112,8 @@ class GitHubUpdateManager(okHttpClient: OkHttpClient) {
                         ?: "Cải thiện hiệu năng và sửa lỗi.",
                     apkName = apkAsset.name,
                     apkSizeBytes = apkAsset.size,
-                    apkDownloadUrl = apkAsset.browserDownloadUrl
+                    apkDownloadUrl = apkAsset.browserDownloadUrl,
+                    releasePageUrl = releasePageUrl
                 )
             )
         }.getOrElse { err ->

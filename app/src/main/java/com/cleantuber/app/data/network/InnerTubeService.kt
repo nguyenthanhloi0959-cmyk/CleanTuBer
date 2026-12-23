@@ -122,21 +122,56 @@ class InnerTubeService(
         throw lastRequestError ?: IllegalStateException("InnerTube không thể tải nội dung.")
     }
 
+    data class PlayerApiResult(
+        val json: JSONObject,
+        val clientName: String
+    )
+
+    class MadeForKidsException(
+        val videoId: String,
+        val title: String = ""
+    ) : IllegalStateException("Nội dung dành cho trẻ em: $videoId")
+
     /** Tries player API clients directly as a playback fallback when NewPipe gets UNPLAYABLE. */
-    suspend fun playerJson(videoId: String): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun playerJson(videoId: String): JSONObject =
+        playerJsonWithClient(videoId).json
+
+    /**
+     * Multi-client InnerTube /player fallback that skips [excludedClients], logs playabilityStatus
+     * and HTTP failures, accepts muxed/adaptive/HLS/DASH manifests, and bounds total latency.
+     */
+    suspend fun playerJsonWithClient(
+        videoId: String,
+        excludedClients: Set<String> = emptySet()
+    ): PlayerApiResult = withContext(Dispatchers.IO) {
         require(videoId.isNotBlank()) { "Thiếu mã video YouTube." }
         data class PlayerClient(val name: String, val version: String, val headerId: String)
-        val clients = listOf(
+        val allClients = listOf(
+            PlayerClient("ANDROID_VR", "1.60.19", "28"),
             PlayerClient("VISIONOS", "1.04", "101"),
             PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85"),
             PlayerClient("WEB_EMBEDDED_PLAYER", INNERTUBE_WEB_CLIENT_VERSION, "56"),
-            PlayerClient("IOS", "20.10.4", "5"),
             PlayerClient("ANDROID", INNERTUBE_ANDROID_CLIENT_VERSION, "3"),
-            PlayerClient("WEB", INNERTUBE_WEB_CLIENT_VERSION, "1")
+            PlayerClient("MWEB", INNERTUBE_WEB_CLIENT_VERSION, "2"),
+            PlayerClient("WEB", INNERTUBE_WEB_CLIENT_VERSION, "1"),
+            PlayerClient("IOS", "20.10.4", "5")
         )
-        val visionOsVisitorData = fetchVisionOsVisitorData()
+        val excludedUpper = excludedClients.map { it.uppercase() }.toSet()
+        val clients = allClients.filterNot { it.name.uppercase() in excludedUpper }
+        if (clients.isEmpty()) {
+            throw IllegalStateException("Đã thử tất cả client dự phòng nhưng không lấy được luồng phát.")
+        }
+
+        val startedAtNs = System.nanoTime()
         var last: Exception? = null
+        var lastPlayabilitySummary = ""
         for (client in clients) {
+            val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+            if (elapsedMs >= PLAYER_FALLBACK_BUDGET_MS) {
+                Log.w(TAG_PLAYER, "player fallback budget exhausted (${elapsedMs}ms) for videoId=$videoId")
+                break
+            }
+            val visionOsVisitorData = if (client.name == "VISIONOS") fetchVisionOsVisitorData() else null
             val body = JSONObject().apply {
                 put("videoId", videoId)
                 put("contentCheckOk", true)
@@ -147,6 +182,13 @@ class InnerTubeService(
                     put("hl", "vi")
                     put("gl", "VN")
                     when (client.name) {
+                        "ANDROID_VR" -> {
+                            put("deviceMake", "Oculus")
+                            put("deviceModel", "Quest 3")
+                            put("osName", "Android")
+                            put("osVersion", "12L")
+                            put("androidSdkVersion", 32)
+                        }
                         "VISIONOS" -> {
                             put("deviceMake", "Apple")
                             put("deviceModel", "RealityDevice17,1")
@@ -159,6 +201,12 @@ class InnerTubeService(
                                 put("visitorData", visionOsVisitorData)
                             }
                         }
+                        "IOS" -> {
+                            put("deviceMake", "Apple")
+                            put("deviceModel", "iPhone16,2")
+                            put("osName", "iOS")
+                            put("osVersion", "18.3.2.22D82")
+                        }
                         "ANDROID" -> {
                             put("androidSdkVersion", Build.VERSION.SDK_INT)
                             put("osName", "Android")
@@ -166,17 +214,26 @@ class InnerTubeService(
                             Build.MANUFACTURER.takeIf(String::isNotBlank)?.let { put("deviceMake", it) }
                             Build.MODEL.takeIf(String::isNotBlank)?.let { put("deviceModel", it) }
                         }
+                        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> {
+                            put("clientScreen", "EMBED")
+                        }
+                        "MWEB" -> {
+                            put("platform", "MOBILE")
+                        }
                     }
                 })
                 if (client.name == "WEB_EMBEDDED_PLAYER" || client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
-                    context.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/embed/$videoId"))
+                    context.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/"))
                 }
                 put("context", context)
             }.toString()
             val clientUserAgent = when (client.name) {
+                "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/${client.version} (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
                 "VISIONOS" -> "com.google.visionos.youtube/${client.version}(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; VN)"
                 "ANDROID" -> "com.google.android.youtube/${client.version} (Linux; U; Android ${Build.VERSION.RELEASE}; vi_VN; ${Build.MODEL} Build/${Build.ID})"
                 "IOS" -> "com.google.ios.youtube/${client.version} (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+                "MWEB" -> "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 else -> DownloaderImpl.USER_AGENT
             }
             DownloaderImpl.registerPlayerClientUserAgent(client.name, clientUserAgent)
@@ -195,55 +252,121 @@ class InnerTubeService(
                             header("X-Goog-Visitor-Id", visionOsVisitorData)
                         }
                     }
-                    if (client.name.startsWith("WEB") && authManager.hasValidSession()) {
-                        authManager.buildInnerTubeAuthHeaders().forEach { (key, value) -> header(key, value) }
-                    } else if (client.name.startsWith("WEB")) {
-                        header("Origin", AuthManager.YOUTUBE_ORIGIN).header("Referer", "${AuthManager.YOUTUBE_ORIGIN}/")
+                    when {
+                        client.name == "MWEB" -> {
+                            header("Origin", "https://m.youtube.com")
+                            header("Referer", "https://m.youtube.com/watch?v=$videoId")
+                        }
+                        client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> {
+                            header("Origin", AuthManager.YOUTUBE_ORIGIN)
+                            header("Referer", "${AuthManager.YOUTUBE_ORIGIN}/embed/$videoId")
+                        }
+                        client.name.startsWith("WEB") && authManager.hasValidSession() -> {
+                            authManager.buildInnerTubeAuthHeaders().forEach { (key, value) -> header(key, value) }
+                        }
+                        client.name.startsWith("WEB") -> {
+                            header("Origin", AuthManager.YOUTUBE_ORIGIN)
+                            header("Referer", "${AuthManager.YOUTUBE_ORIGIN}/")
+                        }
                     }
                 }
                 .build()
             try {
-                // Bound each client attempt so unavailable/restricted videos do not leave the
-                // player spinner waiting on several sequential player API requests.
-                downloader.okHttpClient.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
+                // Bound each client attempt so unavailable/restricted/Kids videos fail over fast.
+                downloader.okHttpClient.newBuilder().callTimeout(PLAYER_CLIENT_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
                     .newCall(request).execute().use { response ->
                     val responseBody = response.body?.string().orEmpty()
-                    Log.d("CleanTuberPlayer", "player fallback videoId=$videoId client=${client.name} status=${response.code}")
                     if (!response.isSuccessful) {
+                        Log.w(
+                            TAG_PLAYER,
+                            "player fallback videoId=$videoId client=${client.name} HTTP=${response.code} body=${responseBody.take(180)}"
+                        )
                         last = IllegalStateException("YouTube player HTTP ${response.code}")
                     } else {
                         val json = JSONObject(responseBody)
+                        if (isMadeForKidsResponse(json)) {
+                            val title = json.optJSONObject("videoDetails")?.optString("title").orEmpty()
+                            Log.w(
+                                TAG_PLAYER,
+                                "Made for Kids detected videoId=$videoId client=${client.name}; stopping client retries"
+                            )
+                            throw MadeForKidsException(videoId, title)
+                        }
+                        val playability = json.optJSONObject("playabilityStatus")
+                        val status = playability?.optString("status").orEmpty()
+                        val reason = playability?.optString("reason").orEmpty()
+                        val subreason = playability
+                            ?.optJSONObject("errorScreen")
+                            ?.optJSONObject("playerErrorMessageRenderer")
+                            ?.optJSONObject("subreason")
+                            ?.let { sub ->
+                                sub.optString("simpleText").ifBlank {
+                                    sub.optJSONArray("runs")?.let { runs ->
+                                        (0 until runs.length()).joinToString("") { idx ->
+                                            runs.optJSONObject(idx)?.optString("text").orEmpty()
+                                        }
+                                    }.orEmpty()
+                                }
+                            }.orEmpty()
+
                         val streamingData = json.optJSONObject("streamingData")
-                        val hasDirectVideoUrl = listOf("formats", "adaptiveFormats").any { key ->
-                            val candidates = streamingData?.optJSONArray(key)
-                            var found = false
-                            if (candidates != null) {
-                                for (index in 0 until candidates.length()) {
-                                    val item = candidates.optJSONObject(index) ?: continue
-                                    if (item.optString("mimeType").startsWith("video/") && item.optString("url").startsWith("http")) {
-                                        found = true
-                                        break
-                                    }
+                        val formats = streamingData?.optJSONArray("formats")
+                        val adaptive = streamingData?.optJSONArray("adaptiveFormats")
+                        var hasMuxedUrl = false
+                        if (formats != null) {
+                            for (index in 0 until formats.length()) {
+                                val item = formats.optJSONObject(index) ?: continue
+                                if (item.optString("mimeType").startsWith("video/") &&
+                                    item.optString("url").startsWith("http")
+                                ) {
+                                    hasMuxedUrl = true
+                                    break
                                 }
                             }
-                            found
+                        }
+                        var hasAdaptiveVideoUrl = false
+                        var hasAdaptiveAudioUrl = false
+                        if (adaptive != null) {
+                            for (index in 0 until adaptive.length()) {
+                                val item = adaptive.optJSONObject(index) ?: continue
+                                val mime = item.optString("mimeType")
+                                val hasHttpUrl = item.optString("url").startsWith("http")
+                                if (!hasHttpUrl) continue
+                                if (mime.startsWith("video/")) hasAdaptiveVideoUrl = true
+                                if (mime.startsWith("audio/")) hasAdaptiveAudioUrl = true
+                            }
                         }
                         val hasHlsManifest = streamingData?.optString("hlsManifestUrl")?.startsWith("http") == true
                         val hasDashManifest = streamingData?.optString("dashManifestUrl")?.startsWith("http") == true
-                        if (json.optJSONObject("playabilityStatus")?.optString("status") == "OK" &&
-                            (hasDirectVideoUrl || hasHlsManifest || hasDashManifest)
-                        ) {
-                            return@withContext json
+                        val isPlayable = hasMuxedUrl ||
+                            (hasAdaptiveVideoUrl && hasAdaptiveAudioUrl) ||
+                            hasHlsManifest ||
+                            hasDashManifest
+
+                        val summary = "status=$status reason=${reason.ifBlank { "-" }} subreason=${subreason.ifBlank { "-" }} " +
+                            "muxed=$hasMuxedUrl adaptiveV=$hasAdaptiveVideoUrl adaptiveA=$hasAdaptiveAudioUrl " +
+                            "hls=$hasHlsManifest dash=$hasDashManifest"
+                        if (status == "OK" && isPlayable) {
+                            Log.d(TAG_PLAYER, "player fallback SUCCESS videoId=$videoId client=${client.name} $summary")
+                            return@withContext PlayerApiResult(json, client.name)
                         }
-                        last = IllegalStateException("Client ${client.name} không trả về luồng phát khả dụng.")
+                        lastPlayabilitySummary = "$status ${reason.ifBlank { subreason }}".trim()
+                        Log.w(TAG_PLAYER, "player fallback REJECTED videoId=$videoId client=${client.name} HTTP=${response.code} $summary")
+                        last = IllegalStateException(
+                            "Client ${client.name} ($lastPlayabilitySummary) không trả về luồng phát khả dụng."
+                        )
                     }
                 }
             } catch (error: Exception) {
-                if (error is CancellationException) throw error
+                if (error is CancellationException || error is MadeForKidsException) throw error
+                Log.w(TAG_PLAYER, "player fallback ERROR videoId=$videoId client=${client.name} err=${error.javaClass.simpleName}: ${error.message}")
                 last = error
             }
         }
-        throw last ?: IllegalStateException("Không lấy được luồng phát từ YouTube.")
+        throw last ?: IllegalStateException(
+            if (lastPlayabilitySummary.isNotBlank()) "Không lấy được luồng phát ($lastPlayabilitySummary)."
+            else "Không lấy được luồng phát từ YouTube."
+        )
     }
 
     private fun fetchVisionOsVisitorData(): String? {
@@ -276,7 +399,7 @@ class InnerTubeService(
             .header("X-Goog-Api-Format-Version", "2")
             .build()
         return runCatching {
-            downloader.okHttpClient.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
+            downloader.okHttpClient.newBuilder().callTimeout(2_500L, TimeUnit.MILLISECONDS).build()
                 .newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use null
                     val visitor = JSONObject(response.body?.string().orEmpty())
@@ -522,12 +645,45 @@ class InnerTubeService(
 
     companion object {
         private const val TAG = "CleanTuberInnerTube"
+        private const val TAG_PLAYER = "CleanTuberPlayer"
+        private const val PLAYER_CLIENT_TIMEOUT_MS = 3_000L
+        private const val PLAYER_FALLBACK_BUDGET_MS = 7_500L
         private const val INNERTUBE_WEB_CLIENT_VERSION = "2.20250101.00.00"
         private const val INNERTUBE_ANDROID_CLIENT_VERSION = "20.10.38"
         private const val BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
         private const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         private const val SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Checks explicit YouTube Made-for-Kids flags (never isFamilySafe):
+         * - isMadeForKids / madeForKids booleans
+         * - playabilityStatus.miniplayer.miniplayerRenderer (PLAYBACK_MODE_PAUSED_ONLY +
+         *   help article answer=9632097 or kids notice text)
+         */
+        fun isMadeForKidsResponse(root: JSONObject): Boolean {
+            fun hasFlag(obj: JSONObject?): Boolean {
+                if (obj == null) return false
+                return obj.optBoolean("isMadeForKids", false) || obj.optBoolean("madeForKids", false)
+            }
+            val miniplayer = root.optJSONObject("playabilityStatus")
+                ?.optJSONObject("miniplayer")
+                ?.optJSONObject("miniplayerRenderer")
+            val miniplayerIsKids = if (miniplayer != null) {
+                val raw = miniplayer.toString()
+                raw.contains("answer=9632097", ignoreCase = true) ||
+                    raw.contains("dành cho trẻ em", ignoreCase = true) ||
+                    raw.contains("made for kids", ignoreCase = true)
+            } else {
+                false
+            }
+            return miniplayerIsKids ||
+                hasFlag(root) ||
+                hasFlag(root.optJSONObject("videoDetails")) ||
+                hasFlag(root.optJSONObject("microformat")?.optJSONObject("playerMicroformatRenderer")) ||
+                hasFlag(root.optJSONObject("playabilityStatus")) ||
+                hasFlag(root.optJSONObject("playerConfig"))
+        }
     }
 
     @Volatile

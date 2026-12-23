@@ -598,7 +598,16 @@ class YouTubeFeedRepository(
             }
         val publishedAt = parsePublishedAtMillis(metadataText)
         val published = formatPublishedTime(publishedText, parsePublishedAtMillis(publishedText).takeIf { it > 0L } ?: publishedAt)
-        val liveMarker = viewCountText.contains("đang xem", ignoreCase = true) || viewCountText.contains("watching", ignoreCase = true)
+        val durationText = extractDurationText(lockup, contentImage)
+        val durationSeconds = parseDurationSeconds(durationText)
+        val hasFixedDuration = hasFixedDuration(durationText)
+        val hasLiveBadge = hasLiveOverlayBadge(contentImage) || hasLiveOverlayBadge(lockup)
+        val elapsedUpload = isElapsedUploadText(publishedText)
+        val liveMarker = !hasFixedDuration && !elapsedUpload && (
+            viewCountText.contains("đang xem", ignoreCase = true) ||
+                viewCountText.contains("watching", ignoreCase = true) ||
+                hasLiveBadge
+            )
         val contentType = lockup.optString("contentType")
         if (contentType.isNotBlank() && contentType != "LOCKUP_CONTENT_TYPE_VIDEO") return null
         return FeedVideoItem(
@@ -608,10 +617,11 @@ class YouTubeFeedRepository(
             channelName = channelName,
             channelAvatarUrl = avatar,
             thumbnailUrl = thumbnail,
-            durationText = "",
+            durationText = durationText,
             viewCountText = viewCountText,
             publishedTimeText = published,
             publishedAtMillis = publishedAt,
+            durationMs = durationSeconds * 1_000L,
             isLive = liveMarker,
             channelBrowseId = channelBrowseId
         )
@@ -660,10 +670,10 @@ class YouTubeFeedRepository(
                     .firstOrNull(String::isNotBlank).orEmpty()
             }
 
-        val durationSeconds = obj.optString("lengthSeconds").toLongOrNull() ?: 0L
-        val durationText = extractPreferredText(obj.opt("lengthText"))
-            .ifBlank { extractDurationFromOverlays(obj.optJSONArray("thumbnailOverlays")) }
-            .ifBlank { formatDuration(durationSeconds) }
+        val rawDurationSeconds = obj.optString("lengthSeconds").toLongOrNull() ?: 0L
+        val durationText = extractDurationText(obj, obj.opt("thumbnailOverlays"))
+            .ifBlank { formatDuration(rawDurationSeconds) }
+        val durationSeconds = rawDurationSeconds.takeIf { it > 0L } ?: parseDurationSeconds(durationText)
         val viewCountText = extractNestedText(obj.opt("shortViewCountText"))
             .ifBlank { extractNestedText(obj.opt("viewCountText")) }
             .ifBlank { extractNestedText(obj.opt("videoInfo")) }
@@ -836,9 +846,114 @@ class YouTubeFeedRepository(
         if (overlays == null) return ""
         for (index in 0 until overlays.length()) {
             val status = findObject(overlays.opt(index), "thumbnailOverlayTimeStatusRenderer") ?: continue
-            extractPreferredText(status.opt("text")).takeIf { it.isNotBlank() }?.let { return it }
+            extractPreferredText(status.opt("text")).takeIf { hasFixedDuration(it) }?.let { return it.trim() }
         }
         return ""
+    }
+
+    private fun extractDurationText(container: JSONObject?, extraNode: Any? = null): String {
+        if (container != null) {
+            extractPreferredText(container.opt("lengthText")).trim()
+                .takeIf(::hasFixedDuration)
+                ?.let { return it }
+            extractDurationFromOverlays(container.optJSONArray("thumbnailOverlays"))
+                .takeIf { it.isNotBlank() }
+                ?.let { return it }
+            container.optString("lengthSeconds").toLongOrNull()?.takeIf { it > 0L }?.let {
+                return formatDuration(it)
+            }
+        }
+        extractDurationFromBadgeViewModels(extraNode)?.let { return it }
+        extractDurationFromBadgeViewModels(container)?.let { return it }
+        extractDurationFromAccessibility(container)?.let { return it }
+        return ""
+    }
+
+    private fun extractDurationFromBadgeViewModels(root: Any?): String? {
+        fun visit(node: Any?): String? = when (node) {
+            is JSONObject -> {
+                node.optJSONObject("thumbnailBadgeViewModel")?.let { badge ->
+                    val text = extractPreferredText(badge.opt("text")).trim()
+                    if (hasFixedDuration(text)) return text
+                }
+                node.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.let { status ->
+                    val text = extractPreferredText(status.opt("text")).trim()
+                    if (hasFixedDuration(text)) return text
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    visit(node.opt(keys.next()))?.let { return it }
+                }
+                null
+            }
+            is JSONArray -> {
+                for (index in 0 until node.length()) {
+                    visit(node.opt(index))?.let { return it }
+                }
+                null
+            }
+            else -> null
+        }
+        return visit(root)
+    }
+
+    private fun extractDurationFromAccessibility(container: JSONObject?): String? {
+        if (container == null) return null
+        val labels = mutableListOf<String>()
+        fun collect(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("accessibilityData")?.optString("label")
+                        ?.takeIf(String::isNotBlank)?.let(labels::add)
+                    node.optJSONObject("accessibilityContext")?.optString("label")
+                        ?.takeIf(String::isNotBlank)?.let(labels::add)
+                    val keys = node.keys()
+                    while (keys.hasNext()) collect(node.opt(keys.next()))
+                }
+                is JSONArray -> for (index in 0 until node.length()) collect(node.opt(index))
+            }
+        }
+        collect(container)
+        val hoursRe = Regex("(\\d+)\\s*(?:giờ|hours?|hrs?)", RegexOption.IGNORE_CASE)
+        val minsRe = Regex("(\\d+)\\s*(?:phút|minutes?|mins?)", RegexOption.IGNORE_CASE)
+        val secsRe = Regex("(\\d+)\\s*(?:giây|seconds?|secs?)", RegexOption.IGNORE_CASE)
+        for (label in labels) {
+            val h = hoursRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val m = minsRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val s = secsRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val total = h * 3_600L + m * 60L + s
+            if (total > 0L) return formatDuration(total)
+        }
+        return null
+    }
+
+    private fun hasLiveOverlayBadge(root: Any?): Boolean {
+        fun visit(node: Any?): Boolean = when (node) {
+            is JSONObject -> {
+                node.optJSONObject("thumbnailBadgeViewModel")?.let { badge ->
+                    val style = badge.optString("badgeStyle").uppercase()
+                    val text = extractPreferredText(badge.opt("text")).uppercase()
+                    if (style.contains("LIVE") || text == "LIVE" || text == "TRỰC TIẾP") return true
+                }
+                node.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.let { status ->
+                    val style = status.optString("style").uppercase()
+                    val text = extractPreferredText(status.opt("text")).uppercase()
+                    if (style == "LIVE" || text == "LIVE" || text == "TRỰC TIẾP") return true
+                }
+                node.keys().asSequence().any { visit(node.opt(it)) }
+            }
+            is JSONArray -> (0 until node.length()).any { visit(node.opt(it)) }
+            else -> false
+        }
+        return visit(root)
+    }
+
+    private fun parseDurationSeconds(text: String): Long {
+        val trimmed = text.trim()
+        if (!hasFixedDuration(trimmed)) return 0L
+        val parts = trimmed.split(':').mapNotNull(String::toLongOrNull)
+        if (parts.isEmpty()) return 0L
+        return parts.fold(0L) { total, part -> total * 60L + part }
     }
 
     private fun formatPublishedAge(published: String): String {

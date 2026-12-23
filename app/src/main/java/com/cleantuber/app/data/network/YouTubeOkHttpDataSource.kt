@@ -337,9 +337,10 @@ class YouTubeOkHttpDataSource private constructor(
         return when (clientParam) {
             "VISIONOS" -> "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; VN)"
             "ANDROID" -> "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
-            "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L) gzip"
+            "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
-            "TVHTML5", "TVHTML5_SIMPLY" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+            "MWEB" -> "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            "TVHTML5", "TVHTML5_SIMPLY", "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
             else -> DownloaderImpl.latestPlayerUserAgent
         }
     }

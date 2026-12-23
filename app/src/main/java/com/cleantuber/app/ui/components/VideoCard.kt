@@ -1,7 +1,6 @@
 package com.cleantuber.app.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -35,7 +35,6 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.YouTubeFeedRepository
-import com.cleantuber.app.ui.theme.LiquidGlassColors
 import com.cleantuber.app.ui.theme.liquidGlassCard
 
 /**
@@ -71,26 +70,51 @@ fun VideoCard(
                 modifier = Modifier.matchParentSize()
             )
 
-            if (video.durationText.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(LiquidGlassColors.DarkGlassSurface.copy(alpha = 0.78f))
-                        .border(
-                            width = 0.75.dp,
-                            brush = LiquidGlassColors.DarkSubtleCardBorderBrush,
-                            shape = RoundedCornerShape(8.dp)
+            val formattedDuration = resolveBadgeDuration(video.durationText, video.durationMs)
+            when {
+                video.isLive -> {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFFE1002D))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sensors,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
                         )
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        text = video.durationText,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                        Text(
+                            text = "TRỰC TIẾP",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                formattedDuration != null -> {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xCC000000))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = formattedDuration,
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
@@ -170,7 +194,7 @@ fun VideoCard(
                     .distinctBy { it.lowercase().replace(Regex("\\s+"), " ") }
                     .joinToString(" • ")
 
-                if (meta.isNotBlank() || video.isLive || video.isPremiere) {
+                if (meta.isNotBlank() || video.isPremiere) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (meta.isNotBlank()) {
                             Text(
@@ -182,19 +206,14 @@ fun VideoCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        val statusLabel = when {
-                            video.isLive -> "Trực tiếp"
-                            video.isPremiere -> "Công chiếu"
-                            else -> null
-                        }
-                        if (statusLabel != null) {
+                        if (video.isPremiere && !video.isLive) {
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = statusLabel,
+                                text = "Công chiếu",
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(Color(0xFFE62117))
-                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xFFE1002D))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                                 color = Color.White,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -214,6 +233,25 @@ fun VideoCard(
                 }
             }
         }
+    }
+}
+
+private fun resolveBadgeDuration(durationText: String, durationMs: Long): String? {
+    val trimmed = durationText.trim()
+    if (trimmed.matches(Regex("\\d+:\\d{2}(?::\\d{2})?"))) {
+        val parts = trimmed.split(':').mapNotNull(String::toLongOrNull)
+        val totalSeconds = parts.fold(0L) { acc, part -> acc * 60L + part }
+        if (totalSeconds > 0L) return trimmed
+    }
+    val secondsFromMs = durationMs / 1_000L
+    if (secondsFromMs <= 0L) return null
+    val hours = secondsFromMs / 3_600L
+    val minutes = (secondsFromMs % 3_600L) / 60L
+    val seconds = secondsFromMs % 60L
+    return if (hours > 0L) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%02d:%02d".format(minutes, seconds)
     }
 }
 

@@ -1,23 +1,14 @@
 package com.cleantuber.app.data.update
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.Settings
-import androidx.core.content.FileProvider
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 
 sealed interface DownloadState {
     data object Idle : DownloadState
@@ -27,11 +18,12 @@ sealed interface DownloadState {
 }
 
 /**
- * Downloads APK updates via OkHttp with real-time progress and launches Android's package installer.
+ * Directs update actions to the official GitHub Releases page in an external browser
+ * instead of downloading or installing APKs in-app (avoids REQUEST_INSTALL_PACKAGES warnings).
  */
 class ApkInstaller(
     context: Context,
-    private val okHttpClient: OkHttpClient
+    @Suppress("UNUSED_PARAMETER") okHttpClient: OkHttpClient
 ) {
     private val appContext = context.applicationContext
 
@@ -42,131 +34,35 @@ class ApkInstaller(
         _downloadState.value = DownloadState.Idle
     }
 
-    suspend fun downloadApk(downloadUrl: String, fileName: String) = withContext(Dispatchers.IO) {
-        _downloadState.value = DownloadState.Downloading(0f)
-        var partialFile: File? = null
-        try {
-            val parsedUrl = Uri.parse(downloadUrl)
-            require(
-                parsedUrl.scheme == "https" && parsedUrl.host?.lowercase()?.let { host -> host in setOf(
-                    "github.com",
-                    "release-assets.githubusercontent.com",
-                    "objects.githubusercontent.com"
-                ) } == true
-            ) {
-                "Đường dẫn tải APK không an toàn."
-            }
-            val downloadsDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                ?: throw IllegalStateException("Không truy cập được thư mục tải xuống.")
-
-            if (!downloadsDir.exists()) {
-                check(downloadsDir.mkdirs() || downloadsDir.isDirectory) {
-                    "Không tạo được thư mục tải xuống."
-                }
-            }
-
-            val safeName = fileName
-                .substringAfterLast('/')
-                .substringAfterLast('\\')
-                .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .takeIf { it.endsWith(".apk", ignoreCase = true) && it != ".apk" }
-                ?: "CleanTuber-update.apk"
-            val targetFile = File(downloadsDir, safeName)
-            val tempFile = File(downloadsDir, "$safeName.part")
-            partialFile = tempFile
-            tempFile.delete()
-
-            val request = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "CleanTuber-Android")
-                .build()
-
-            okHttpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("Tải APK thất bại (HTTP ${response.code})")
-                }
-                val body = response.body ?: throw IllegalStateException("Phản hồi tải APK trống.")
-                val totalBytes = body.contentLength()
-
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(8 * 1024)
-                        var downloaded = 0L
-                        var read: Int
-                        while (input.read(buffer).also { read = it } != -1) {
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0L) {
-                                val progress = (downloaded.toFloat() / totalBytes.toFloat())
-                                    .coerceIn(0f, 1f)
-                                _downloadState.value = DownloadState.Downloading(progress)
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                if (tempFile.length() == 0L || (totalBytes > 0L && tempFile.length() != totalBytes)) {
-                    throw IllegalStateException("Tệp APK tải về không đầy đủ.")
-                }
-            }
-            val apkSignature = ByteArray(4)
-            FileInputStream(tempFile).use { input ->
-                if (input.read(apkSignature) != apkSignature.size ||
-                    !apkSignature.contentEquals(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
-                ) {
-                    throw IllegalStateException("Tệp tải xuống không phải APK hợp lệ.")
-                }
-            }
-
-            if (targetFile.exists() && !targetFile.delete()) {
-                throw IllegalStateException("Không thể thay thế APK cũ.")
-            }
-            if (!tempFile.renameTo(targetFile)) {
-                throw IllegalStateException("Không thể hoàn tất lưu tệp APK.")
-            }
-            partialFile = null
-            _downloadState.value = DownloadState.Completed(targetFile)
-        } catch (cancelled: CancellationException) {
-            partialFile?.delete()
+    /**
+     * Opens the verified GitHub Releases page in an external browser.
+     */
+    fun openReleasePage(context: Context = appContext, releaseUrl: String): Boolean {
+        val parsed = runCatching { Uri.parse(releaseUrl) }.getOrNull()
+        val host = parsed?.host?.lowercase()
+        val isSafeGitHubUrl = parsed?.scheme == "https" &&
+            (host == "github.com" || host == "www.github.com")
+        val targetUri = if (isSafeGitHubUrl) {
+            parsed!!
+        } else {
+            Uri.parse(DEFAULT_RELEASES_URL)
+        }
+        val browserIntent = Intent(Intent.ACTION_VIEW, targetUri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(browserIntent)
             _downloadState.value = DownloadState.Idle
-            throw cancelled
-        } catch (err: Exception) {
-            partialFile?.delete()
-            _downloadState.value = DownloadState.Failed(
-                err.message ?: "Không thể tải bản cập nhật."
-            )
+            true
+        } catch (_: ActivityNotFoundException) {
+            _downloadState.value = DownloadState.Failed("Không tìm thấy trình duyệt để mở trang tải về.")
+            false
         }
     }
 
-    /**
-     * Checks install-packages permission on Android 8+ and launches the system APK installer.
-     * Returns true if installer intent was launched, false if user was redirected to permission settings.
-     */
-    fun installApk(context: Context, apkFile: File): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            val settingsIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(settingsIntent)
-            return false
-        }
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(installIntent)
-        return true
+    companion object {
+        const val DEFAULT_RELEASES_URL =
+            "https://github.com/${GitHubUpdateManager.GITHUB_OWNER}/${GitHubUpdateManager.GITHUB_REPO}/releases/latest"
     }
 }

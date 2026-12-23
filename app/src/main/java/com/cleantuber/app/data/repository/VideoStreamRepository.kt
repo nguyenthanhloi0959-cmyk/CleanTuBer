@@ -1,10 +1,15 @@
 package com.cleantuber.app.data.repository
 
+import android.util.Log
 import com.cleantuber.app.data.settings.AudioQualityPreference
 import com.cleantuber.app.data.network.InnerTubeService
+import com.cleantuber.app.player.VideoCodecSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
@@ -63,14 +68,16 @@ data class VideoDetails(
     val qualityOptions: List<VideoQualityOption>,
     val audioCandidates: List<AudioStreamOption>,
     val bestAudioStream: AudioStreamOption?,
-    val relatedVideos: List<RelatedVideoItem>
+    val relatedVideos: List<RelatedVideoItem>,
+    val sourceClient: String? = null,
+    val isMadeForKids: Boolean = false
 )
 
 /**
  * Extracts real video/audio streams using NewPipeExtractor on Dispatchers.IO.
- * Optimized for Android 10+ smooth hardware decoding:
+ * Optimized for smooth hardware decoding:
  * - Single clean standard per resolution (1080p down to 144p).
- * - Prioritizes H.264 (AVC) > VP9 > AV1.
+ * - Prioritizes AV1 > VP9 > H.264 only when backed by a hardware decoder.
  * - Prioritizes original-track AAC (M4A) audio over Opus for crisp, crackle-free sound.
  */
 class VideoStreamRepository(private val innerTubeService: InnerTubeService? = null) {
@@ -78,7 +85,9 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
     suspend fun getVideoDetails(
         videoUrl: String,
         audioPreference: AudioQualityPreference = AudioQualityPreference.HIGHER,
-        preferAlternateClient: Boolean = false
+        preferAlternateClient: Boolean = false,
+        excludedClients: Set<String> = emptySet(),
+        preferCompatibleH264: Boolean = false
     ): VideoDetails = withContext(Dispatchers.IO) {
         val youtubeService = NewPipe.getService(YOUTUBE_SERVICE_ID)
         // Avoid retrying several equivalent YouTube URL forms: they trigger the same extractor
@@ -86,10 +95,15 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         val videoId = extractVideoId(videoUrl)
         if (preferAlternateClient && videoId.isNotBlank()) {
             val alternateClientResult = try {
-                innerTubeService?.playerJson(videoId)?.let { parseDirectPlayerResponse(it, videoId, audioPreference) }
+                innerTubeService?.playerJsonWithClient(videoId, excludedClients)?.let { result ->
+                    parseDirectPlayerResponse(result.json, videoId, audioPreference, result.clientName, preferCompatibleH264)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (kids: InnerTubeService.MadeForKidsException) {
+                throw kids
+            } catch (err: Exception) {
+                Log.w(TAG, "Alternate client fallback failed videoId=$videoId excluded=$excludedClients: ${err.message}")
                 null
             }
             if (alternateClientResult != null) return@withContext alternateClientResult
@@ -102,7 +116,15 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         var lastExtractionError: Exception? = null
         for (candidate in candidateUrls) {
             try {
-                resolvedInfo = StreamInfo.getInfo(youtubeService, candidate)
+                resolvedInfo = withTimeout(NEWPIPE_TIMEOUT_MS) {
+                    runInterruptible(Dispatchers.IO) {
+                        StreamInfo.getInfo(youtubeService, candidate)
+                    }
+                }
+                break
+            } catch (timeout: TimeoutCancellationException) {
+                Log.w(TAG, "NewPipe extraction timed out after ${NEWPIPE_TIMEOUT_MS}ms for videoId=$videoId")
+                lastExtractionError = timeout
                 break
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -110,6 +132,7 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                 val errorChain = generateSequence(error as Throwable?) { it.cause }
                     .joinToString(" ") { "${it.javaClass.simpleName} ${it.message.orEmpty()}" }
                     .lowercase()
+                Log.w(TAG, "NewPipe extraction failed for videoId=$videoId: $errorChain")
                 val retryable = "unplayable" in errorChain ||
                     "contentnotavailableexception" in errorChain ||
                     "this video is not available" in errorChain ||
@@ -122,16 +145,24 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         }
         val info = resolvedInfo ?: run {
             val fallback = try {
-                if (videoId.isBlank()) null else innerTubeService?.playerJson(videoId)?.let {
-                    parseDirectPlayerResponse(it, videoId, audioPreference)
+                if (videoId.isBlank()) null else innerTubeService?.playerJsonWithClient(videoId, excludedClients)?.let { result ->
+                    parseDirectPlayerResponse(result.json, videoId, audioPreference, result.clientName, preferCompatibleH264)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (kids: InnerTubeService.MadeForKidsException) {
+                throw kids
+            } catch (err: Exception) {
+                Log.w(TAG, "Direct InnerTube fallback failed for videoId=$videoId: ${err.message}")
                 null
             }
             if (fallback != null) return@withContext fallback
             throw (lastExtractionError ?: IllegalStateException("Video không khả dụng."))
+        }
+
+        if (isStreamInfoMadeForKids(info)) {
+            val resolvedId = info.id.orEmpty().ifBlank { videoId }
+            throw InnerTubeService.MadeForKidsException(resolvedId, info.name.orEmpty())
         }
 
         val publishedTime = info.textualUploadDate.orEmpty()
@@ -152,7 +183,7 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         }?.let { url ->
             VideoQualityOption(
                 id = "hls_auto",
-                label = "Auto (HLS)",
+                label = "Tự động",
                 resolution = "Auto",
                 height = 720,
                 fps = 30,
@@ -163,35 +194,74 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             )
         }
 
+        val dashFallback = info.dashMpdUrl?.takeIf {
+            it.isNotBlank() && (it.startsWith("http://", true) || it.startsWith("https://", true))
+        }?.let { url ->
+            VideoQualityOption(
+                id = "dash_auto",
+                label = "Tự động",
+                resolution = "Auto",
+                height = 720,
+                fps = 30,
+                codec = "DASH",
+                url = url,
+                isVideoOnly = false,
+                bitrate = 0
+            )
+        }
+
+        val manifestFallbacks = listOfNotNull(hlsFallback, dashFallback)
         val allCandidates = (videoOnlyOptions + muxedFallbackOptions)
-        val android10Optimal = allCandidates
-            .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
+        val hardwareCandidates = allCandidates
+            .filter { codecPriority(it.codec) >= 0 }
             .ifEmpty { allCandidates }
+        val android10Optimal = hardwareCandidates
+            .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
+            .ifEmpty { hardwareCandidates }
 
         // Keep ONE best stream per resolution (1080p -> 144p)
-        // Prefer H.264 > VP9 > AV1; prefer muxed at <= 360p for instant single-stream playback
-        // Keep discrete tracks when the extractor exposes them, including for live streams;
-        // fall back to the adaptive HLS manifest only when it has no selectable variants.
+        // Prefer HW AV1 > HW VP9 > H.264; exclude SW-only AV1/VP9; prefer muxed at <= 360p.
+        // Fall back to adaptive HLS/DASH manifests when discrete variants are unavailable.
         val singleStandardQualities = android10Optimal
             .sortedWith(
                 compareByDescending<VideoQualityOption> { it.height }
-                    .thenByDescending { if (it.height <= 360 && !it.isVideoOnly) 1 else 0 }
-                    .thenByDescending { codecPriority(it.codec) }
-                    .thenByDescending { if (it.fps <= 30) 1 else 0 }
+                    .thenByDescending {
+                        if (preferCompatibleH264 && !it.isVideoOnly) 2
+                        else if (it.height <= 360 && !it.isVideoOnly) 1 else 0
+                    }
+                    .thenByDescending {
+                        if (preferCompatibleH264) {
+                            if (it.codec.equals("H.264", ignoreCase = true)) 10 else codecPriority(it.codec)
+                        } else codecPriority(it.codec)
+                    }
+                    .thenByDescending { it.fps }
                     .thenByDescending { it.bitrate }
             )
             .distinctBy { it.height }
-            .ifEmpty { listOfNotNull(hlsFallback) }
+            .ifEmpty { manifestFallbacks }
 
-        if (singleStandardQualities.isEmpty() && videoId.isNotBlank() && innerTubeService != null) {
+        val needsPostLiveDirectCheck = !isLive &&
+            info.duration > 7_200L &&
+            singleStandardQualities.isNotEmpty() &&
+            singleStandardQualities.all { it.id == "hls_auto" || it.id == "dash_auto" }
+
+        if ((singleStandardQualities.isEmpty() || needsPostLiveDirectCheck) && videoId.isNotBlank() && innerTubeService != null) {
             val directFallback = try {
-                parseDirectPlayerResponse(innerTubeService.playerJson(videoId), videoId, audioPreference)
+                val result = innerTubeService.playerJsonWithClient(videoId, excludedClients)
+                parseDirectPlayerResponse(result.json, videoId, audioPreference, result.clientName, preferCompatibleH264)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (kids: InnerTubeService.MadeForKidsException) {
+                throw kids
+            } catch (err: Exception) {
+                Log.w(TAG, "Direct fallback for empty/post-live stream videoId=$videoId: ${err.message}")
                 null
             }
-            if (directFallback != null) return@withContext directFallback
+            if (directFallback != null && (singleStandardQualities.isEmpty() ||
+                    directFallback.qualityOptions.any { it.id != "hls_auto" && it.id != "dash_auto" })
+            ) {
+                return@withContext directFallback
+            }
         }
 
         val audioCandidates = buildAudioCandidates(info.audioStreams.orEmpty(), audioPreference)
@@ -240,12 +310,13 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             durationSeconds = info.duration,
             description = info.description?.content.orEmpty(),
             isLive = isLive,
-            qualityOptions = if (isLive && hlsFallback != null) listOf(hlsFallback) else singleStandardQualities,
+            qualityOptions = if (isLive && manifestFallbacks.isNotEmpty()) manifestFallbacks else singleStandardQualities,
             audioCandidates = audioCandidates,
             bestAudioStream = audioCandidates.firstOrNull(),
             // Keep playback extraction independent from the optional recommendations request.
             // The manager fills/enriches this list asynchronously after prepare() is underway.
-            relatedVideos = extractedRelated
+            relatedVideos = extractedRelated,
+            sourceClient = "NEWPIPE"
         )
     }
 
@@ -320,8 +391,11 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                             .ifBlank { metadataParts.firstOrNull { it.contains(Regex("\\d+\\s*(giây|phút|giờ|ngày|tuần|tháng|năm|seconds?|minutes?|hours?|days?|weeks?|months?|years?)", RegexOption.IGNORE_CASE)) }.orEmpty() }
                         val publishedAt = YouTubeFeedRepository.parsePublishedAtMillis(publishedRaw)
                         val published = YouTubeFeedRepository.formatPublishedTime(publishedRaw, publishedAt)
-                        val durationText = jsonText(renderer.opt("lengthText"))
+                        val durationText = extractRelatedDurationText(renderer)
                         val durationSeconds = parseDurationSeconds(durationText)
+                            .takeIf { it > 0L }
+                            ?: renderer.optString("lengthSeconds").toLongOrNull()
+                            ?: 0L
                         val status = findJsonObject(renderer, "thumbnailOverlayTimeStatusRenderer")
                         val statusText = jsonText(status?.opt("text"))
                         val elapsed = publishedRaw.contains("ago", true) || publishedRaw.contains("trước", true) ||
@@ -411,9 +485,73 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
     }
 
     private fun parseDurationSeconds(text: String): Long {
-        val parts = text.split(':').mapNotNull(String::toLongOrNull)
+        val trimmed = text.trim()
+        if (!trimmed.matches(Regex("\\d+:\\d{2}(?::\\d{2})?"))) return 0L
+        val parts = trimmed.split(':').mapNotNull(String::toLongOrNull)
         if (parts.isEmpty()) return 0L
         return parts.fold(0L) { total, part -> total * 60L + part }
+    }
+
+    private fun extractRelatedDurationText(renderer: org.json.JSONObject): String {
+        val timestampRe = Regex("\\d+:\\d{2}(?::\\d{2})?")
+        jsonText(renderer.opt("lengthText")).trim().takeIf { timestampRe.matches(it) }?.let { return it }
+        renderer.optString("lengthSeconds").toLongOrNull()?.takeIf { it > 0L }?.let {
+            return YouTubeFeedRepository.formatDuration(it)
+        }
+        fun findBadgeDuration(node: Any?): String? = when (node) {
+            is org.json.JSONObject -> {
+                node.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.let { status ->
+                    val text = jsonText(status.opt("text")).trim()
+                    if (timestampRe.matches(text)) return text
+                }
+                node.optJSONObject("thumbnailBadgeViewModel")?.let { badge ->
+                    val text = jsonText(badge.opt("text")).trim()
+                    if (timestampRe.matches(text)) return text
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findBadgeDuration(node.opt(keys.next()))?.let { return it }
+                }
+                null
+            }
+            is org.json.JSONArray -> {
+                for (index in 0 until node.length()) {
+                    findBadgeDuration(node.opt(index))?.let { return it }
+                }
+                null
+            }
+            else -> null
+        }
+        findBadgeDuration(renderer.opt("contentImage"))?.let { return it }
+        findBadgeDuration(renderer.opt("thumbnailOverlays"))?.let { return it }
+        findBadgeDuration(renderer)?.let { return it }
+
+        val labels = mutableListOf<String>()
+        fun collectLabels(node: Any?) {
+            when (node) {
+                is org.json.JSONObject -> {
+                    node.optJSONObject("accessibilityData")?.optString("label")
+                        ?.takeIf(String::isNotBlank)?.let(labels::add)
+                    node.optJSONObject("accessibilityContext")?.optString("label")
+                        ?.takeIf(String::isNotBlank)?.let(labels::add)
+                    val keys = node.keys()
+                    while (keys.hasNext()) collectLabels(node.opt(keys.next()))
+                }
+                is org.json.JSONArray -> for (index in 0 until node.length()) collectLabels(node.opt(index))
+            }
+        }
+        collectLabels(renderer)
+        val hoursRe = Regex("(\\d+)\\s*(?:giờ|hours?|hrs?)", RegexOption.IGNORE_CASE)
+        val minsRe = Regex("(\\d+)\\s*(?:phút|minutes?|mins?)", RegexOption.IGNORE_CASE)
+        val secsRe = Regex("(\\d+)\\s*(?:giây|seconds?|secs?)", RegexOption.IGNORE_CASE)
+        for (label in labels) {
+            val h = hoursRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val m = minsRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val s = secsRe.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val total = h * 3_600L + m * 60L + s
+            if (total > 0L) return YouTubeFeedRepository.formatDuration(total)
+        }
+        return ""
     }
 
     private fun parseHumanViewCount(text: String): Long {
@@ -448,10 +586,17 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
     private fun parseDirectPlayerResponse(
         root: org.json.JSONObject,
         videoId: String,
-        audioPreference: AudioQualityPreference
+        audioPreference: AudioQualityPreference,
+        sourceClient: String? = null,
+        preferCompatibleH264: Boolean = false
     ): VideoDetails? {
         val videoDetails = root.optJSONObject("videoDetails") ?: return null
+        if (InnerTubeService.isMadeForKidsResponse(root)) {
+            val resolvedId = videoDetails.optString("videoId").takeIf(String::isNotBlank) ?: videoId
+            throw InnerTubeService.MadeForKidsException(resolvedId, videoDetails.optString("title"))
+        }
         val streaming = root.optJSONObject("streamingData") ?: return null
+        val playability = root.optJSONObject("playabilityStatus")
         val qualityOptions = mutableListOf<VideoQualityOption>()
         val formats = streaming.optJSONArray("formats") ?: org.json.JSONArray()
         for (index in 0 until formats.length()) {
@@ -512,40 +657,66 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         }
         val hlsUrl = streaming.optString("hlsManifestUrl").takeIf { it.startsWith("https://") || it.startsWith("http://") }
         val dashUrl = streaming.optString("dashManifestUrl").takeIf { it.startsWith("https://") || it.startsWith("http://") }
-        val isLive = videoDetails.optBoolean("isLiveContent") || streaming.optLong("expiresInSeconds", 0L) > 0L &&
-            videoDetails.optLong("lengthSeconds", 0L) <= 0L
-        if (hlsUrl != null && (qualityOptions.isEmpty() || audioOptions.isEmpty() && qualityOptions.all { it.isVideoOnly } || isLive)) {
-            qualityOptions.clear()
-            qualityOptions += VideoQualityOption(
-                id = "hls_auto", label = "Tự động (HLS)", resolution = "Auto", height = 720, fps = 30,
-                codec = "HLS", url = hlsUrl, isVideoOnly = false, bitrate = 0
-            )
-            audioOptions.clear()
+        val lengthSeconds = videoDetails.optLong("lengthSeconds", 0L)
+        // YouTube keeps isLiveContent=true on post-live VODs even after the stream ends;
+        // only treat it as actively live when isLive=true or lengthSeconds <= 0.
+        val isLive = videoDetails.optBoolean("isLive") ||
+            (videoDetails.optBoolean("isLiveContent") && lengthSeconds <= 0L)
+        val missingPlayableAudio = audioOptions.isEmpty() && qualityOptions.all { it.isVideoOnly }
+        val useManifestFallback = qualityOptions.isEmpty() || missingPlayableAudio || isLive
+        Log.d(
+            TAG,
+            "parseDirectPlayer videoId=$videoId client=${sourceClient ?: "unknown"} status=${playability?.optString("status")} " +
+                "isLive=$isLive length=$lengthSeconds discrete=${qualityOptions.size} audio=${audioOptions.size} " +
+                "hls=${hlsUrl != null} dash=${dashUrl != null}"
+        )
+        val manifestFallbacks = buildList {
+            if (hlsUrl != null) {
+                add(
+                    VideoQualityOption(
+                        id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                        codec = "HLS", url = hlsUrl, isVideoOnly = false, bitrate = 0
+                    )
+                )
+            }
+            if (dashUrl != null) {
+                add(
+                    VideoQualityOption(
+                        id = "dash_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                        codec = "DASH", url = dashUrl, isVideoOnly = false, bitrate = 0
+                    )
+                )
+            }
         }
-        if (dashUrl != null && (
-                qualityOptions.isEmpty() || audioOptions.isEmpty() && qualityOptions.all { it.isVideoOnly }
-            )
-        ) {
-            qualityOptions.clear()
-            qualityOptions += VideoQualityOption(
-                id = "dash_auto", label = "Tự động (DASH)", resolution = "Auto", height = 720, fps = 30,
-                codec = "DASH", url = dashUrl, isVideoOnly = false, bitrate = 0
-            )
+        val sortedQualities: List<VideoQualityOption>
+        if (useManifestFallback && manifestFallbacks.isNotEmpty()) {
+            sortedQualities = manifestFallbacks
             audioOptions.clear()
+        } else {
+            if (qualityOptions.isEmpty()) return null
+            val hardwareQualities = qualityOptions
+                .filter { codecPriority(it.codec) >= 0 }
+                .ifEmpty { qualityOptions }
+            val optimalQualities = hardwareQualities
+                .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
+                .ifEmpty { hardwareQualities }
+            sortedQualities = optimalQualities
+                .sortedWith(
+                    compareByDescending<VideoQualityOption> { it.height }
+                        .thenByDescending {
+                            if (preferCompatibleH264 && !it.isVideoOnly) 2
+                            else if (it.height <= 360 && !it.isVideoOnly) 1 else 0
+                        }
+                        .thenByDescending {
+                            if (preferCompatibleH264) {
+                                if (it.codec.equals("H.264", ignoreCase = true)) 10 else codecPriority(it.codec)
+                            } else codecPriority(it.codec)
+                        }
+                        .thenByDescending { it.fps }
+                        .thenByDescending { it.bitrate }
+                )
+                .distinctBy { it.height }
         }
-        if (qualityOptions.isEmpty()) return null
-        val optimalQualities = qualityOptions
-            .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
-            .ifEmpty { qualityOptions }
-        val sortedQualities = optimalQualities
-            .sortedWith(
-                compareByDescending<VideoQualityOption> { it.height }
-                    .thenByDescending { if (it.height <= 360 && !it.isVideoOnly) 1 else 0 }
-                    .thenByDescending { codecPriority(it.codec) }
-                    .thenByDescending { if (it.fps <= 30) 1 else 0 }
-                    .thenByDescending { it.bitrate }
-            )
-            .distinctBy { it.height }
         val sortedAudio = audioOptions.sortedWith(
             compareByDescending<AudioStreamOption> { if (isAacAudio(it.codec, it.mimeType)) 1 else 0 }
                 .thenByDescending { option ->
@@ -570,13 +741,14 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             channelAvatarUrl = "",
             thumbnailUrl = thumbnail.ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
             viewCount = videoDetails.optString("viewCount").toLongOrNull() ?: 0L,
-            durationSeconds = videoDetails.optString("lengthSeconds").toLongOrNull() ?: 0L,
+            durationSeconds = lengthSeconds,
             description = videoDetails.optString("shortDescription"),
             isLive = isLive,
             qualityOptions = sortedQualities,
             audioCandidates = sortedAudio,
             bestAudioStream = sortedAudio.firstOrNull(),
-            relatedVideos = emptyList()
+            relatedVideos = emptyList(),
+            sourceClient = sourceClient
         )
     }
 
@@ -662,11 +834,18 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         }
     }
 
-    private fun codecPriority(codec: String): Int = when (codec) {
-        "H.264" -> 3
-        "VP9" -> 2
-        "AV1" -> 1
-        else -> 0
+    private fun codecPriority(codec: String): Int =
+        VideoCodecSupport.codecPriority(null, codec)
+
+    private fun isStreamInfoMadeForKids(info: StreamInfo): Boolean {
+        return runCatching {
+            val method = info.javaClass.methods.firstOrNull {
+                it.parameterCount == 0 &&
+                    (it.name.equals("isMadeForKids", ignoreCase = true) ||
+                        it.name.equals("getMadeForKids", ignoreCase = true))
+            }
+            method?.invoke(info) == true
+        }.getOrDefault(false)
     }
 
     private fun isAacAudio(codec: String?, mimeType: String?): Boolean {
@@ -675,8 +854,10 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
     }
 
     companion object {
+        private const val TAG = "CleanTuberPlayer"
         private const val YOUTUBE_SERVICE_ID = 0
         private const val MAX_OPTIMAL_HEIGHT = 1080
+        private const val NEWPIPE_TIMEOUT_MS = 5_500L
 
         fun extractVideoId(url: String): String {
             if (url.isBlank()) return ""

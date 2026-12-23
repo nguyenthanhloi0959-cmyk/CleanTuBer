@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">CleanTuber</string>
+    <string name="playback_notification_channel_name">Phát media</string>
 </resources>

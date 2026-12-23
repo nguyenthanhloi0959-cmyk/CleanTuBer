@@ -75,10 +75,22 @@ class DownloaderImpl private constructor(
         builder.header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.6")
 
         // Only inject WEB YouTube auth headers when the request is not a non-WEB InnerTube client
-        // (e.g., NewPipeExtractor's ANDROID/IOS/TV player requests use clientName != 1 and fail if
-        // WEB Cookie/SAPISIDHASH/Origin headers are injected).
+        // (e.g., NewPipeExtractor's VISIONOS/ANDROID/IOS/TV player requests may omit
+        // X-YouTube-Client-Name and only set context.client.clientName in the JSON body).
         val clientNameHeader = headers["X-YouTube-Client-Name"]?.firstOrNull()
-        val isNonWebInnerTubeClient = clientNameHeader != null && clientNameHeader != "1"
+        val bodyClientName = if (url.contains("youtubei/v1/") && dataToSend != null) {
+            runCatching {
+                JSONObject(String(dataToSend, Charsets.UTF_8))
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    ?.uppercase()
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        } else null
+        val isNonWebInnerTubeClient =
+            (clientNameHeader != null && clientNameHeader != "1") ||
+                (bodyClientName != null && bodyClientName != "WEB")
         if (shouldAttachYouTubeAuth(url) && !isNonWebInnerTubeClient && authManager.hasValidSession()) {
             authManager.buildInnerTubeAuthHeaders().forEach { (key, value) ->
                 if (!headers.containsKey(key)) {

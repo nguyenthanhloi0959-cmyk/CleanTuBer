@@ -1,8 +1,15 @@
 package com.cleantuber.app.ui.player
 
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.hardware.SensorManager
+import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
+import android.view.LayoutInflater
 import android.view.OrientationEventListener
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -71,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,14 +103,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.cleantuber.app.R
 import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.RelatedVideoItem
 import com.cleantuber.app.data.repository.VideoQualityOption
+import com.cleantuber.app.data.repository.VideoStreamRepository
 import com.cleantuber.app.data.repository.YouTubeFeedRepository
 import com.cleantuber.app.player.CleanTuberPlayerManager
 import com.cleantuber.app.player.PlaybackProgress
@@ -134,12 +147,13 @@ fun PlayerOverlayScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val hapticFeedback = LocalHapticFeedback.current
     val exoPlayer = remember(playerManager) { playerManager.getOrCreatePlayer() }
 
     var isFullscreen by remember { mutableStateOf(false) }
     var userLockedPortrait by remember { mutableStateOf(false) }
-    var deviceReturnedToPortrait by remember { mutableStateOf(false) }
+    var userLockedFullscreen by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showDescription by remember { mutableStateOf(false) }
@@ -180,8 +194,8 @@ fun PlayerOverlayScreen(
         }
     }
 
-    LaunchedEffect(isExpanded, configuration.orientation, userLockedPortrait) {
-        if (isExpanded && !userLockedPortrait) {
+    LaunchedEffect(isExpanded, configuration.orientation, userLockedPortrait, userLockedFullscreen) {
+        if (isExpanded && !userLockedPortrait && !userLockedFullscreen) {
             isFullscreen = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
     }
@@ -189,7 +203,7 @@ fun PlayerOverlayScreen(
     val exitFullscreenToPortrait = {
         if (isFullscreen) {
             userLockedPortrait = true
-            deviceReturnedToPortrait = false
+            userLockedFullscreen = false
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             isFullscreen = false
             showControls = true
@@ -197,36 +211,95 @@ fun PlayerOverlayScreen(
     }
     val enterFullscreen = {
         userLockedPortrait = false
-        deviceReturnedToPortrait = false
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        userLockedFullscreen = true
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         isFullscreen = true
         showControls = true
     }
 
-    DisposableEffect(activity, userLockedPortrait) {
-        val listener = if (activity != null && userLockedPortrait) {
-            object : OrientationEventListener(activity) {
-                override fun onOrientationChanged(orientation: Int) {
-                    if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return
-                    if (orientation <= 20 || orientation >= 340 || orientation in 160..200) {
-                        deviceReturnedToPortrait = true
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+    val currentUserLockedPortrait by rememberUpdatedState(userLockedPortrait)
+    val currentUserLockedFullscreen by rememberUpdatedState(userLockedFullscreen)
+
+    // Allow only 3 standard orientations (portrait, landscape left/right); ignore 180° ± 45°
+    // with ~500ms debounce, and stop the accelerometer sensor when the activity enters background.
+    DisposableEffect(activity, lifecycleOwner, isExpanded, isInPipMode) {
+        if (activity == null || !isExpanded || isInPipMode) {
+            return@DisposableEffect onDispose {}
+        }
+        val listener = object : OrientationEventListener(activity, SensorManager.SENSOR_DELAY_UI) {
+            private var candidateZone = 0 // 0=ignored, 1=upright portrait, 2=landscape left/right
+            private var candidateSinceMs = 0L
+
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                if (orientation in 135..225) {
+                    // Block reverse portrait (180° ± 45°) completely.
+                    candidateZone = 0
+                    candidateSinceMs = 0L
+                    return
+                }
+                val zone = when {
+                    orientation <= 35 || orientation >= 325 -> 1
+                    orientation in 55..125 || orientation in 235..305 -> 2
+                    else -> 0
+                }
+                if (zone == 0) {
+                    // Keep the existing timer when tilted slightly between thresholds.
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (zone != candidateZone) {
+                    candidateZone = zone
+                    candidateSinceMs = now
+                    return
+                }
+                if (now - candidateSinceMs < ORIENTATION_DEBOUNCE_MS) return
+
+                if (zone == 1) {
+                    if (currentUserLockedPortrait) {
+                        userLockedPortrait = false
+                    } else if (currentIsFullscreen && !currentUserLockedFullscreen) {
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        isFullscreen = false
+                        showControls = true
+                    }
+                } else if (zone == 2) {
+                    if (currentUserLockedFullscreen) {
+                        userLockedFullscreen = false
+                    } else if (!currentIsFullscreen && !currentUserLockedPortrait) {
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        isFullscreen = true
+                        showControls = true
                     }
                 }
-            }.also { it.enable() }
-        } else null
-        onDispose { listener?.disable() }
-    }
-
-    LaunchedEffect(userLockedPortrait, deviceReturnedToPortrait) {
-        if (userLockedPortrait && deviceReturnedToPortrait) {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-            userLockedPortrait = false
-            deviceReturnedToPortrait = false
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> listener.enable()
+                Lifecycle.Event.ON_STOP -> listener.disable()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            listener.enable()
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            listener.disable()
         }
     }
 
-    DisposableEffect(activity, isExpanded) {
-        if (isExpanded) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    DisposableEffect(activity, isExpanded, isInPipMode) {
+        if (isExpanded && !isInPipMode) {
+            activity?.requestedOrientation = if (currentIsFullscreen) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        }
         onDispose {
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -266,6 +339,8 @@ fun PlayerOverlayScreen(
         ) {
             ExoPlayerSurface(
                 exoPlayer = exoPlayer,
+                zoomToFill = false,
+                keepScreenOn = uiState.isPlaying,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -375,6 +450,7 @@ fun PlayerOverlayScreen(
                 ExoPlayerSurface(
                     exoPlayer = exoPlayer,
                     zoomToFill = isFullscreen && zoomToFill,
+                    keepScreenOn = uiState.isPlaying,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -472,7 +548,62 @@ fun PlayerOverlayScreen(
                         .weight(1f)
                         .navigationBarsPadding()
                 ) {
-                    if (uiState.errorMessage != null) {
+                    if (uiState.isMadeForKids) {
+                        val kidsVideoId = uiState.lastVideoUrl
+                            ?.let(VideoStreamRepository::extractVideoId)
+                            .orEmpty()
+                        item(key = "made_for_kids_notice") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp)
+                                    .liquidGlassCard(RoundedCornerShape(16.dp))
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Nội dung dành cho trẻ em",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                uiState.madeForKidsTitle?.let { title ->
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = "Video dạng này khuyến khích xem trực tiếp trên ứng dụng YouTube để có trải nghiệm tốt nhất.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(
+                                        enabled = kidsVideoId.isNotBlank(),
+                                        onClick = { openInYouTubeApp(context, kidsVideoId) }
+                                    ) {
+                                        Text("Mở bằng YouTube")
+                                    }
+                                    OutlinedButton(onClick = {
+                                        playerManager.stopAndClear()
+                                        onExpandChange(false)
+                                    }) {
+                                        Text("Đóng")
+                                    }
+                                }
+                            }
+                        }
+                    } else if (uiState.errorMessage != null) {
+                        val fallbackVideoId = uiState.currentVideo?.videoId
+                            ?.takeIf(String::isNotBlank)
+                            ?: uiState.lastVideoUrl?.let(VideoStreamRepository::extractVideoId).orEmpty()
+                        val showOpenInYouTube = fallbackVideoId.isNotBlank() &&
+                            !isOfflineNetworkError(uiState.errorMessage)
                         item(key = "player_error") {
                             Column(
                                 modifier = Modifier
@@ -493,11 +624,24 @@ fun PlayerOverlayScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     style = MaterialTheme.typography.bodySmall
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Button(onClick = { playerManager.retry() }) {
-                                        Text("Thử lại")
+                                if (showOpenInYouTube) {
+                                    Button(
+                                        onClick = { openInYouTubeApp(context, fallbackVideoId) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Mở bằng YouTube")
                                     }
-                                    OutlinedButton(onClick = { playerManager.stopAndClear() }) {
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (!showOpenInYouTube) {
+                                        Button(onClick = { playerManager.retry() }) {
+                                            Text("Thử lại")
+                                        }
+                                    }
+                                    OutlinedButton(onClick = {
+                                        playerManager.stopAndClear()
+                                        onExpandChange(false)
+                                    }) {
                                         Text("Đóng")
                                     }
                                 }
@@ -603,7 +747,7 @@ fun PlayerOverlayScreen(
                                     PlayerActionChip(
                                         icon = Icons.Default.Settings,
                                         label = uiState.selectedQuality?.label ?: "Chất lượng",
-                                        enabled = (if (details.isLive) uiState.availableQualityOptions else details.qualityOptions).isNotEmpty(),
+                                        enabled = uiState.availableQualityOptions.ifEmpty { details.qualityOptions }.isNotEmpty(),
                                         onClick = { showQualitySheet = true }
                                     )
                                     PlayerActionChip(
@@ -704,6 +848,7 @@ fun PlayerOverlayScreen(
                                     channelAvatarUrl = related.channelAvatarUrl,
                                     thumbnailUrl = related.thumbnailUrl,
                                     durationText = YouTubeFeedRepository.formatDuration(related.durationSeconds),
+                                    durationMs = related.durationSeconds.coerceAtLeast(0L) * 1_000L,
                                     viewCountText = YouTubeFeedRepository.formatViewCount(related.viewCount),
                                     publishedTimeText = related.publishedTimeText,
                                     publishedAtMillis = related.publishedAtMillis,
@@ -721,7 +866,7 @@ fun PlayerOverlayScreen(
 
     if (showQualitySheet) {
         val qualities = uiState.currentVideo?.let { details ->
-            if (details.isLive) uiState.availableQualityOptions else details.qualityOptions
+            uiState.availableQualityOptions.ifEmpty { details.qualityOptions }
         }.orEmpty()
         ModalBottomSheet(
             onDismissRequest = { showQualitySheet = false },
@@ -912,7 +1057,7 @@ private fun YouTubePlayerOsd(
                             forceDarkOverlay = true
                         )
                         .clickable(enabled = (uiState.currentVideo?.let { details ->
-                            if (details.isLive) uiState.availableQualityOptions.isNotEmpty() else details.qualityOptions.isNotEmpty()
+                            uiState.availableQualityOptions.ifEmpty { details.qualityOptions }.isNotEmpty()
                         } == true)) {
                             onOpenQuality()
                         }
@@ -1525,24 +1670,29 @@ private fun LandscapeSuggestions(
 internal fun ExoPlayerSurface(
     exoPlayer: ExoPlayer,
     zoomToFill: Boolean = false,
+    keepScreenOn: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            PlayerView(ctx).apply {
+            (LayoutInflater.from(ctx).inflate(R.layout.player_view_surface, null, false) as PlayerView).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 player = exoPlayer
                 useController = false
-                keepScreenOn = true
+                this.keepScreenOn = keepScreenOn
                 resizeMode = if (zoomToFill) {
                     AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 } else {
                     AspectRatioFrameLayout.RESIZE_MODE_FIT
                 }
+                Log.d(
+                    "CleanTuberQuality",
+                    "playerView created surface=SurfaceView resizeMode=${if (zoomToFill) "RESIZE_MODE_ZOOM" else "RESIZE_MODE_FIT"}"
+                )
             }
         },
         update = { view ->
@@ -1550,10 +1700,18 @@ internal fun ExoPlayerSurface(
                 view.player = exoPlayer
             }
             view.useController = false
-            view.resizeMode = if (zoomToFill) {
+            view.keepScreenOn = keepScreenOn
+            val targetResizeMode = if (zoomToFill) {
                 AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             } else {
                 AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            if (view.resizeMode != targetResizeMode) {
+                view.resizeMode = targetResizeMode
+                Log.d(
+                    "CleanTuberQuality",
+                    "playerView surface=SurfaceView resizeMode=${if (zoomToFill) "RESIZE_MODE_ZOOM" else "RESIZE_MODE_FIT"}"
+                )
             }
         },
         onRelease = { view ->
@@ -1561,6 +1719,8 @@ internal fun ExoPlayerSurface(
         }
     )
 }
+
+private const val ORIENTATION_DEBOUNCE_MS = 200L
 
 private fun formatMillis(ms: Long): String {
     if (ms <= 0L) return "0:00"
@@ -1572,6 +1732,37 @@ private fun formatMillis(ms: Long): String {
         "%d:%02d:%02d".format(h, m, s)
     } else {
         "%d:%02d".format(m, s)
+    }
+}
+
+private fun isOfflineNetworkError(message: String): Boolean {
+    val normalized = message.lowercase()
+    return "unknownhost" in normalized ||
+        "connectexception" in normalized ||
+        "no route to host" in normalized ||
+        "network is unreachable" in normalized ||
+        "failed to connect" in normalized ||
+        "sockettimeout" in normalized ||
+        "timed out" in normalized ||
+        "timeout" in normalized ||
+        "kiểm tra mạng" in normalized ||
+        "quá lâu" in normalized
+}
+
+private fun openInYouTubeApp(context: Context, videoId: String) {
+    if (videoId.isBlank()) return
+    val watchUri = Uri.parse("https://www.youtube.com/watch?v=$videoId")
+    val youtubeIntent = Intent(Intent.ACTION_VIEW, watchUri).apply {
+        setPackage("com.google.android.youtube")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val browserIntent = Intent(Intent.ACTION_VIEW, watchUri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching {
+        context.startActivity(youtubeIntent)
+    }.onFailure {
+        runCatching { context.startActivity(browserIntent) }
     }
 }
 

@@ -3,6 +3,8 @@ package com.cleantuber.app.player
 import android.app.PictureInPictureParams
 import android.content.ComponentName
 import android.content.Context
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -13,6 +15,7 @@ import android.util.Rational
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -20,16 +23,25 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.cleantuber.app.data.network.InnerTubeService
 import com.cleantuber.app.data.network.YouTubeOkHttpDataSource
 import com.cleantuber.app.data.repository.AudioStreamOption
 import com.cleantuber.app.data.repository.VideoDetails
@@ -45,6 +57,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,7 +66,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 data class PlaybackProgress(
     val currentPositionMs: Long = 0L,
@@ -71,7 +86,9 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val playbackSpeed: Float = 1.0f,
     val hasPrevious: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isMadeForKids: Boolean = false,
+    val madeForKidsTitle: String? = null
 )
 
 /**
@@ -102,9 +119,16 @@ class CleanTuberPlayerManager(
 
     private val videoHistoryStack = ArrayDeque<String>()
     private val failedQualityIds = mutableSetOf<String>()
+    private val failedClients = mutableSetOf<String>()
     private var audioCandidateIndex = 0
-    private var hasRetriedExtraction = false
+    private var extractionClientRetryCount = 0
     private var currentPreferAlternateClient = false
+    private var currentPreferCompatibleH264 = false
+    private var currentManifestType = "discrete"
+    private var currentDecoderName = "unknown"
+    private var isAdaptivePlayback = false
+    private var isAppInForeground = true
+    private var isVideoDisabledForBackground = false
     private var bufferingFallbackAttempts = 0
     private var playbackRequestId = 0L
     private var lastLocalCheckpointAtMs = 0L
@@ -117,6 +141,18 @@ class CleanTuberPlayerManager(
     private val _progressState = MutableStateFlow(PlaybackProgress())
     val progressState: StateFlow<PlaybackProgress> = _progressState.asStateFlow()
 
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        val disableVideo = !inForeground
+        if (isVideoDisabledForBackground != disableVideo) {
+            isVideoDisabledForBackground = disableVideo
+            trackSelector.parameters = trackSelector.parameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disableVideo)
+                .build()
+        }
+        updateProgressLoopState()
+    }
+
     fun getOrCreatePlayer(): ExoPlayer {
         exoPlayer?.let { return it }
 
@@ -125,8 +161,46 @@ class CleanTuberPlayerManager(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val preferredMimeTypes = VideoCodecSupport.preferredVideoMimeTypes().toTypedArray()
+        trackSelector.parameters = trackSelector.parameters.buildUpon()
+            .setPreferredVideoMimeTypes(*preferredMimeTypes)
+            .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+            .setAllowVideoMixedMimeTypeAdaptiveness(true)
+            .setAllowVideoNonSeamlessAdaptiveness(true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isVideoDisabledForBackground)
+            .build()
+        Log.d(
+            QUALITY_TAG,
+            "TrackSelector init hwAv1=${VideoCodecSupport.supportsHardwareAv1} hwVp9=${VideoCodecSupport.supportsHardwareVp9} preferred=${preferredMimeTypes.joinToString()}"
+        )
+
+        val hardwareOnlyAv1Vp9Selector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                mimeType,
+                requiresSecureDecoder,
+                requiresTunnelingDecoder
+            )
+            if (mimeType.equals(MimeTypes.VIDEO_AV1, ignoreCase = true) ||
+                mimeType.equals(MimeTypes.VIDEO_VP9, ignoreCase = true)
+            ) {
+                decoders.filter { VideoCodecSupport.isHardwareAcceleratedDecoder(it.name) }
+            } else {
+                decoders
+            }
+        }
+
         val renderersFactory = DefaultRenderersFactory(appContext)
             .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(hardwareOnlyAv1Vp9Selector)
+
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(appContext)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 12_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_ETHERNET, 15_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 8_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 8_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 5_000_000L)
+            .setResetOnNetworkTypeChange(true)
+            .build()
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -141,6 +215,7 @@ class CleanTuberPlayerManager(
 
         return ExoPlayer.Builder(appContext, renderersFactory)
             .setTrackSelector(trackSelector)
+            .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -148,9 +223,10 @@ class CleanTuberPlayerManager(
             .build()
             .also { player ->
                 player.addListener(playerListener)
+                player.addAnalyticsListener(qualityAnalyticsListener)
                 exoPlayer = player
                 ensureSessionControllerConnected()
-                startProgressLoop()
+                updateProgressLoopState()
             }
     }
 
@@ -213,17 +289,26 @@ class CleanTuberPlayerManager(
         bufferingWatchdogJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
+        stopProgressLoop()
         bufferingWatchdogJob = null
         extractionWatchdogJob = null
         relatedLoadJob = null
         failedQualityIds.clear()
+        failedClients.clear()
         adaptiveTrackOverrides.clear()
+        isAdaptivePlayback = false
         trackSelector.parameters = trackSelector.parameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .clearVideoSizeConstraints()
+            .setForceHighestSupportedBitrate(false)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isVideoDisabledForBackground)
             .build()
         audioCandidateIndex = 0
-        hasRetriedExtraction = false
+        extractionClientRetryCount = 0
         currentPreferAlternateClient = preferAlternateClient
+        currentPreferCompatibleH264 = false
+        currentManifestType = "discrete"
+        currentDecoderName = "unknown"
         bufferingFallbackAttempts = 0
         lastReadyAtMs = 0L
         bytesTransferredCounter.set(0L)
@@ -239,7 +324,9 @@ class CleanTuberPlayerManager(
                 isRelatedLoading = false,
                 isPlaying = false,
                 hasPrevious = videoHistoryStack.isNotEmpty(),
-                errorMessage = null
+                errorMessage = null,
+                isMadeForKids = false,
+                madeForKidsTitle = null
             )
         }
 
@@ -255,7 +342,8 @@ class CleanTuberPlayerManager(
                 videoUrl = videoUrl,
                 resumePositionMs = resumePositionMs.coerceAtLeast(0L),
                 requestId = requestId,
-                preferAlternateClient = preferAlternateClient
+                preferAlternateClient = preferAlternateClient,
+                preferCompatibleH264 = false
             )
         }
         startExtractionWatchdog(requestId)
@@ -265,7 +353,8 @@ class CleanTuberPlayerManager(
         videoUrl: String,
         resumePositionMs: Long,
         requestId: Long,
-        preferAlternateClient: Boolean = false
+        preferAlternateClient: Boolean = false,
+        preferCompatibleH264: Boolean = false
     ) {
         val currentSettings = settingsManager.settings.value
         val maxPreferredHeight = resolvePreferredMaxHeight(
@@ -275,13 +364,40 @@ class CleanTuberPlayerManager(
 
         runCatching {
             if (requestId != playbackRequestId) throw CancellationException("Superseded video request")
-            streamRepository.getVideoDetails(videoUrl, currentSettings.audioQuality, preferAlternateClient)
+            streamRepository.getVideoDetails(
+                videoUrl = videoUrl,
+                audioPreference = currentSettings.audioQuality,
+                preferAlternateClient = preferAlternateClient,
+                excludedClients = failedClients.toSet(),
+                preferCompatibleH264 = preferCompatibleH264
+            )
         }.onSuccess { details ->
             // NewPipe extraction may finish after cancellation; never let an old request
             // replace the stream selected most recently by the user.
             if (requestId != playbackRequestId) return@onSuccess
             extractionWatchdogJob?.cancel()
             extractionWatchdogJob = null
+            if (details.isMadeForKids) {
+                exoPlayer?.apply {
+                    playWhenReady = false
+                    stop()
+                    clearMediaItems()
+                }
+                _uiState.update {
+                    it.copy(
+                        lastVideoUrl = videoUrl,
+                        currentVideo = null,
+                        selectedQuality = null,
+                        availableQualityOptions = emptyList(),
+                        isLoading = false,
+                        isPlaying = false,
+                        errorMessage = null,
+                        isMadeForKids = true,
+                        madeForKidsTitle = details.title.takeIf(String::isNotBlank)
+                    )
+                }
+                return@onSuccess
+            }
             val initialQuality = pickInitialQuality(
                 options = details.qualityOptions,
                 preferredMaxHeight = maxPreferredHeight,
@@ -295,6 +411,14 @@ class CleanTuberPlayerManager(
                     )
                 }
                 return@onSuccess
+            }
+
+            if (!details.isLive && details.durationSeconds > 0L) {
+                _progressState.value = PlaybackProgress(
+                    currentPositionMs = resumePositionMs,
+                    durationMs = details.durationSeconds * 1_000L,
+                    bufferedPositionMs = 0L
+                )
             }
 
             _uiState.update {
@@ -347,6 +471,28 @@ class CleanTuberPlayerManager(
             extractionWatchdogJob?.cancel()
             extractionWatchdogJob = null
             if (err is CancellationException) throw err
+            if (err is InnerTubeService.MadeForKidsException) {
+                Log.w(TAG, "Stopping playback for Made for Kids videoId=${err.videoId}")
+                exoPlayer?.apply {
+                    playWhenReady = false
+                    stop()
+                    clearMediaItems()
+                }
+                _uiState.update {
+                    it.copy(
+                        lastVideoUrl = videoUrl,
+                        currentVideo = null,
+                        selectedQuality = null,
+                        availableQualityOptions = emptyList(),
+                        isLoading = false,
+                        isPlaying = false,
+                        errorMessage = null,
+                        isMadeForKids = true,
+                        madeForKidsTitle = err.title.takeIf(String::isNotBlank)
+                    )
+                }
+                return@onFailure
+            }
             Log.e(TAG, "playVideo failed for $videoUrl", err)
             _uiState.update {
                 it.copy(
@@ -363,15 +509,22 @@ class CleanTuberPlayerManager(
      */
     fun switchQuality(selectedStream: VideoQualityOption) {
         val details = _uiState.value.currentVideo ?: return
-        if (details.isLive && selectedStream.isAdaptiveTrack) {
+        if (selectedStream.isAdaptiveTrack || (isAdaptivePlayback && selectedStream.id == ADAPTIVE_AUTO_ID)) {
             runCatching {
                 val parameters = trackSelector.parameters.buildUpon()
                 if (selectedStream.id == ADAPTIVE_AUTO_ID) {
-                    parameters.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    parameters
+                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .clearVideoSizeConstraints()
+                        .setForceHighestSupportedBitrate(false)
                 } else {
                     val override = adaptiveTrackOverrides[selectedStream.id]
-                        ?: error("Track livestream không còn khả dụng.")
-                    parameters.setOverrideForType(override)
+                        ?: error("Track video không còn khả dụng.")
+                    parameters
+                        .setOverrideForType(override)
+                        .setMinVideoSize(0, selectedStream.height.coerceAtLeast(1))
+                        .setMaxVideoSize(Int.MAX_VALUE, selectedStream.height.coerceAtLeast(1))
+                        .setForceHighestSupportedBitrate(true)
                 }
                 trackSelector.parameters = parameters.build()
                 _uiState.update { it.copy(selectedQuality = selectedStream, errorMessage = null) }
@@ -385,6 +538,12 @@ class CleanTuberPlayerManager(
             val currentPos = player.currentPosition.coerceAtLeast(0L)
             val wasPlaying = player.playWhenReady || _uiState.value.isPlaying
 
+            trackSelector.parameters = trackSelector.parameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .clearVideoSizeConstraints()
+                .setForceHighestSupportedBitrate(false)
+                .build()
+
             _uiState.update {
                 it.copy(
                     selectedQuality = selectedStream,
@@ -393,7 +552,6 @@ class CleanTuberPlayerManager(
                 )
             }
 
-            player.stop()
             applyStreamToPlayer(
                 details = details,
                 quality = selectedStream,
@@ -451,11 +609,25 @@ class CleanTuberPlayerManager(
         bufferingWatchdogJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
+        stopProgressLoop()
         bufferingWatchdogJob = null
+        extractionWatchdogJob = null
+        relatedLoadJob = null
         failedQualityIds.clear()
+        failedClients.clear()
+        adaptiveTrackOverrides.clear()
+        isAdaptivePlayback = false
         videoHistoryStack.clear()
-        exoPlayer?.stop()
-        exoPlayer?.clearMediaItems()
+        trackSelector.parameters = trackSelector.parameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .clearVideoSizeConstraints()
+            .setForceHighestSupportedBitrate(false)
+            .build()
+        exoPlayer?.apply {
+            playWhenReady = false
+            stop()
+            clearMediaItems()
+        }
         _progressState.value = PlaybackProgress()
         _uiState.value = PlayerUiState()
     }
@@ -477,11 +649,16 @@ class CleanTuberPlayerManager(
         bufferingWatchdogJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
+        stopProgressLoop()
         bufferingWatchdogJob = null
-        progressLoopJob?.cancel()
+        extractionWatchdogJob = null
+        relatedLoadJob = null
+        adaptiveTrackOverrides.clear()
+        scope.coroutineContext.cancelChildren()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         exoPlayer?.removeListener(playerListener)
+        exoPlayer?.removeAnalyticsListener(qualityAnalyticsListener)
         exoPlayer?.release()
         exoPlayer = null
     }
@@ -524,6 +701,19 @@ class CleanTuberPlayerManager(
             .setArtworkUri(details.thumbnailUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
             .build()
 
+        isAdaptivePlayback = quality.id == "hls_auto" || quality.id == "dash_auto" || quality.isAdaptiveTrack
+        currentManifestType = when (quality.id) {
+            "hls_auto" -> "HLS"
+            "dash_auto" -> "DASH"
+            else -> if (quality.isAdaptiveTrack) "adaptive" else if (quality.isVideoOnly) "adaptive-merged" else "discrete-muxed"
+        }
+        Log.d(
+            TAG,
+            "applyStream videoId=${details.videoId} isLive=${details.isLive} sourceClient=${details.sourceClient ?: "unknown"} " +
+                "manifest=$currentManifestType quality=${quality.label} codec=${quality.codec} bitrate=${quality.bitrate / 1000}kbps " +
+                "isVideoOnly=${quality.isVideoOnly} audio=${audio?.codec ?: "muxed"}/${(audio?.bitrate ?: 0) / 1000}kbps " +
+                "videoUrl=${summarizeStreamUrl(quality.url)} audioUrl=${summarizeStreamUrl(audio?.url)}"
+        )
         val videoItem = MediaItem.Builder()
             .setMediaId(details.videoId)
             .setUri(quality.url)
@@ -580,31 +770,74 @@ class CleanTuberPlayerManager(
         // Keep the user's selected resolution as the first choice. Buffer recovery below
         // moves to a muxed stream if a high quality adaptive pair cannot start.
         val candidates = if (hasAudioStream) options else options.filter { !it.isVideoOnly }.ifEmpty { options }
+        val allAdaptive = candidates.all { it.isAdaptiveTrack || it.id == "hls_auto" || it.id == "dash_auto" }
+        if (allAdaptive) {
+            return candidates.firstOrNull { it.id == "hls_auto" } ?: candidates.first()
+        }
         return candidates.firstOrNull { it.height <= preferredMaxHeight } ?: candidates.last()
     }
 
-    private fun startProgressLoop() {
+    private fun resolveEffectiveDurationMs(player: ExoPlayer, details: VideoDetails?): Long {
+        val rawPlayerDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val metadataDuration = details
+            ?.takeIf { !it.isLive && it.durationSeconds > 0L }
+            ?.let { it.durationSeconds * 1_000L }
+            ?: 0L
+        return maxOf(rawPlayerDuration, metadataDuration)
+    }
+
+    private fun updateProgressLoopState() {
+        val shouldPoll = isAppInForeground &&
+            exoPlayer?.isPlaying == true &&
+            _uiState.value.currentVideo != null
+        if (shouldPoll) {
+            startProgressLoop()
+        } else {
+            stopProgressLoop()
+        }
+    }
+
+    private fun emitCurrentProgressSnapshot() {
+        val player = exoPlayer ?: return
+        val details = _uiState.value.currentVideo ?: return
+        val progress = PlaybackProgress(
+            currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+            durationMs = resolveEffectiveDurationMs(player, details),
+            bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
+        )
+        if (progress != _progressState.value) {
+            _progressState.value = progress
+        }
+    }
+
+    private fun stopProgressLoop() {
         progressLoopJob?.cancel()
+        progressLoopJob = null
+    }
+
+    private fun startProgressLoop() {
+        if (progressLoopJob?.isActive == true) return
         progressLoopJob = scope.launch {
             while (isActive) {
                 val player = exoPlayer
-                if (player != null && _uiState.value.currentVideo != null) {
-                    val progress = PlaybackProgress(
-                        currentPositionMs = player.currentPosition.coerceAtLeast(0L),
-                        durationMs = player.duration.coerceAtLeast(0L),
-                        bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
-                    )
-                    if (progress != _progressState.value) {
-                        _progressState.value = progress
-                    }
-                    if (SystemClock.elapsedRealtime() - lastLocalCheckpointAtMs >= LOCAL_CHECKPOINT_INTERVAL_MS) {
-                        persistCurrentProgress(progress.currentPositionMs, progress.durationMs)
-                    }
+                val details = _uiState.value.currentVideo
+                if (!isAppInForeground || player == null || details == null || !player.isPlaying) {
+                    break
                 }
-                // Avoid waking the main thread twice per second while paused or in the
-                // background. Playing progress remains smooth enough at 1 Hz.
-                delay(if (player?.isPlaying == true) 1_000L else 2_500L)
+                val progress = PlaybackProgress(
+                    currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+                    durationMs = resolveEffectiveDurationMs(player, details),
+                    bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
+                )
+                if (progress != _progressState.value) {
+                    _progressState.value = progress
+                }
+                if (SystemClock.elapsedRealtime() - lastLocalCheckpointAtMs >= LOCAL_CHECKPOINT_INTERVAL_MS) {
+                    persistCurrentProgress(progress.currentPositionMs, progress.durationMs)
+                }
+                delay(PROGRESS_POLL_INTERVAL_MS)
             }
+            progressLoopJob = null
         }
     }
 
@@ -615,7 +848,11 @@ class CleanTuberPlayerManager(
         val details = _uiState.value.currentVideo ?: return
         val player = exoPlayer
         val position = positionMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: 0L
-        val duration = durationMs ?: player?.duration?.takeIf { it > 0L } ?: details.durationSeconds * 1_000L
+        val duration = durationMs ?: if (player != null) {
+            resolveEffectiveDurationMs(player, details)
+        } else {
+            details.durationSeconds * 1_000L
+        }
         lastLocalCheckpointAtMs = SystemClock.elapsedRealtime()
         onWatchProgress(
             FeedVideoItem(
@@ -668,6 +905,10 @@ class CleanTuberPlayerManager(
             _uiState.update {
                 it.copy(isLoading = isLoading && it.errorMessage == null)
             }
+            if (!isLoading) {
+                emitCurrentProgressSnapshot()
+            }
+            updateProgressLoopState()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -675,67 +916,140 @@ class CleanTuberPlayerManager(
             val mediaId = player.currentMediaItem?.mediaId
             if (mediaId.isNullOrBlank() || mediaId != _uiState.value.currentVideo?.videoId) return
             _uiState.update { it.copy(isPlaying = isPlaying) }
+            emitCurrentProgressSnapshot()
+            updateProgressLoopState()
             persistCurrentProgress()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
             val currentVideo = _uiState.value.currentVideo ?: return
-            if (!currentVideo.isLive) return
-            val options = mutableListOf(
-                VideoQualityOption(
-                    id = ADAPTIVE_AUTO_ID,
-                    label = "Tự động",
-                    resolution = "Auto",
-                    height = 0,
-                    fps = 0,
-                    codec = "HLS",
-                    url = "",
-                    isVideoOnly = false,
-                    bitrate = 0,
-                    isAdaptiveTrack = true
-                )
+            if (!currentVideo.isLive && !isAdaptivePlayback) return
+            if (isVideoDisabledForBackground) return
+
+            val autoOption = VideoQualityOption(
+                id = ADAPTIVE_AUTO_ID,
+                label = "Tự động",
+                resolution = "Auto",
+                height = 0,
+                fps = 0,
+                codec = if (isAdaptivePlayback && _uiState.value.selectedQuality?.id == "dash_auto") "DASH" else "HLS",
+                url = "",
+                isVideoOnly = false,
+                bitrate = 0,
+                isAdaptiveTrack = true
             )
-            val overrides = mutableMapOf<String, TrackSelectionOverride>()
-            tracks.groups.forEachIndexed { groupIndex, group ->
-                if (group.type != C.TRACK_TYPE_VIDEO) return@forEachIndexed
+
+            data class BestTrackCandidate(
+                val option: VideoQualityOption,
+                val override: TrackSelectionOverride,
+                val codecRank: Int,
+                val bitrate: Int
+            )
+
+            val bestByResFps = mutableMapOf<Pair<Int, Int>, BestTrackCandidate>()
+            tracks.groups.forEach { group ->
+                if (group.type != C.TRACK_TYPE_VIDEO) return@forEach
                 for (trackIndex in 0 until group.length) {
                     if (!group.isTrackSupported(trackIndex)) continue
                     val format = group.getTrackFormat(trackIndex)
                     if (format.height <= 0) continue
-                    val fps = format.frameRate.takeIf { it.isFinite() && it > 0 }?.toInt() ?: 0
-                    val id = "hls_${groupIndex}_${trackIndex}_${format.height}_$fps"
-                    val label = "${format.height}p" + if (fps > 30) "($fps)" else ""
-                    options += VideoQualityOption(
-                        id = id,
-                        label = label,
-                        resolution = "${format.height}p",
-                        height = format.height,
-                        fps = fps,
-                        codec = format.codecs.orEmpty(),
-                        url = "",
-                        isVideoOnly = false,
-                        bitrate = format.bitrate.coerceAtLeast(0),
-                        isAdaptiveTrack = true
+                    val codecRank = VideoCodecSupport.codecPriority(format.sampleMimeType, format.codecs)
+                    if (codecRank < 0) continue
+                    val fps = format.frameRate.takeIf { it.isFinite() && it > 0f }?.roundToInt() ?: 0
+                    val key = format.height to fps
+                    val bitrate = format.bitrate.coerceAtLeast(0)
+                    val existing = bestByResFps[key]
+                    if (existing != null &&
+                        (existing.codecRank > codecRank ||
+                            (existing.codecRank == codecRank && existing.bitrate >= bitrate))
+                    ) {
+                        continue
+                    }
+                    val id = "adaptive_${format.height}_$fps"
+                    val label = "${format.height}p" + if (fps > 30) "$fps" else ""
+                    bestByResFps[key] = BestTrackCandidate(
+                        option = VideoQualityOption(
+                            id = id,
+                            label = label,
+                            resolution = "${format.height}p",
+                            height = format.height,
+                            fps = fps,
+                            codec = format.codecs.orEmpty(),
+                            url = "",
+                            isVideoOnly = false,
+                            bitrate = bitrate,
+                            isAdaptiveTrack = true
+                        ),
+                        override = TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)),
+                        codecRank = codecRank,
+                        bitrate = bitrate
                     )
-                    overrides[id] = TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex))
                 }
             }
+
+            if (bestByResFps.isEmpty()) {
+                return
+            }
+
             adaptiveTrackOverrides.clear()
-            adaptiveTrackOverrides.putAll(overrides)
-            val distinctOptions = listOf(options.first()) + options.drop(1)
+            bestByResFps.values.forEach { candidate ->
+                adaptiveTrackOverrides[candidate.option.id] = candidate.override
+            }
+
+            val sortedOptions = bestByResFps.values
+                .map { it.option }
                 .sortedWith(compareByDescending<VideoQualityOption> { it.height }.thenByDescending { it.fps })
-                .distinctBy { it.height to it.fps }
+            val distinctOptions = listOf(autoOption) + sortedOptions
+
+            val tracksSummary = sortedOptions.joinToString(", ") {
+                "${it.label}[${it.codec},${it.bitrate / 1000}kbps]"
+            }
+            Log.d(
+                QUALITY_TAG,
+                "onTracksChanged videoId=${currentVideo.videoId} isLive=${currentVideo.isLive} " +
+                    "sourceClient=${currentVideo.sourceClient ?: "unknown"} manifest=$currentManifestType options=$tracksSummary"
+            )
+
             _uiState.update { state ->
-                if (state.availableQualityOptions == distinctOptions) state
-                else state.copy(
-                    availableQualityOptions = distinctOptions,
-                    selectedQuality = if (state.selectedQuality?.id == "hls_auto") options.first() else state.selectedQuality
-                )
+                val currentSelected = state.selectedQuality
+                val nextSelected = when {
+                    currentSelected == null ||
+                        currentSelected.id == "hls_auto" ||
+                        currentSelected.id == "dash_auto" ||
+                        currentSelected.id == ADAPTIVE_AUTO_ID -> autoOption
+                    distinctOptions.any { it.id == currentSelected.id } ->
+                        distinctOptions.first { it.id == currentSelected.id }
+                    else -> autoOption
+                }
+                if (state.availableQualityOptions == distinctOptions && state.selectedQuality == nextSelected) {
+                    state
+                } else {
+                    state.copy(
+                        availableQualityOptions = distinctOptions,
+                        selectedQuality = nextSelected
+                    )
+                }
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            Log.e(TAG, "ExoPlayer error (${error.errorCodeName})", error)
+            val httpError = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()
+            val httpCode = httpError?.responseCode
+            val sourceClient = _uiState.value.currentVideo?.sourceClient
+            val currentQuality = _uiState.value.selectedQuality
+            val failingClientParam = httpError?.dataSpec?.uri?.getQueryParameter("c")?.uppercase()
+                ?.takeIf(String::isNotBlank)
+                ?: currentQuality?.url?.takeIf(String::isNotBlank)?.let {
+                    runCatching { Uri.parse(it).getQueryParameter("c")?.uppercase() }.getOrNull()
+                }
+            Log.e(
+                TAG,
+                "ExoPlayer error (${error.errorCodeName}) videoId=${_uiState.value.currentVideo?.videoId} " +
+                    "client=${sourceClient ?: "newpipe"} c=${failingClientParam ?: "-"} httpCode=${httpCode ?: "n/a"}",
+                error
+            )
             val currentPlayerVideoId = exoPlayer?.currentMediaItem?.mediaId
             val stateVideoId = _uiState.value.currentVideo?.videoId
             if (currentPlayerVideoId.isNullOrBlank() || currentPlayerVideoId != stateVideoId) {
@@ -744,13 +1058,14 @@ class CleanTuberPlayerManager(
             }
             bufferingWatchdogJob?.cancel()
             bufferingWatchdogJob = null
+            stopProgressLoop()
             val details = _uiState.value.currentVideo
-            val currentQuality = _uiState.value.selectedQuality
             val currentPos = (exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
 
             if (lastReadyAtMs > 0L && SystemClock.elapsedRealtime() - lastReadyAtMs >= LONG_PLAYBACK_RESET_MS) {
-                hasRetriedExtraction = false
+                extractionClientRetryCount = 0
                 failedQualityIds.clear()
+                failedClients.clear()
             }
             lastReadyAtMs = 0L
 
@@ -758,42 +1073,73 @@ class CleanTuberPlayerManager(
                 failedQualityIds.add(currentQuality.id)
             }
 
-            // 1. If video-only stream failed and there is another audio candidate, try swapping audio once
-            if (currentQuality != null && currentQuality.isVideoOnly &&
-                details != null && audioCandidateIndex + 1 < details.audioCandidates.size
-            ) {
-                audioCandidateIndex += 1
-                Log.w(TAG, "Trying alternate audio stream #$audioCandidateIndex for ${currentQuality.label}")
-                applyStreamToPlayer(
-                    details = details,
-                    quality = currentQuality,
-                    audio = details.audioCandidates[audioCandidateIndex],
-                    positionMs = currentPos,
-                    playWhenReady = true
+            val isHttp403 = httpCode == 403
+            if (isHttp403) {
+                if (!sourceClient.isNullOrBlank()) {
+                    failedClients.add(sourceClient)
+                }
+                if (!failingClientParam.isNullOrBlank()) {
+                    failedClients.add(failingClientParam)
+                }
+                Log.w(
+                    TAG,
+                    "HTTP 403 detected on client=${sourceClient ?: "newpipe"} c=${failingClientParam ?: "-"}; " +
+                        "skipping audio/quality fallbacks on same client (excluded=$failedClients)"
                 )
-                return
+            } else {
+                // 1. If video-only stream failed and there is another audio candidate, try swapping audio once
+                if (currentQuality != null && currentQuality.isVideoOnly &&
+                    details != null && audioCandidateIndex + 1 < details.audioCandidates.size
+                ) {
+                    audioCandidateIndex += 1
+                    Log.w(TAG, "Trying alternate audio stream #$audioCandidateIndex for ${currentQuality.label}")
+                    applyStreamToPlayer(
+                        details = details,
+                        quality = currentQuality,
+                        audio = details.audioCandidates[audioCandidateIndex],
+                        positionMs = currentPos,
+                        playWhenReady = true
+                    )
+                    return
+                }
+
+                // 2. Step down to the next unfailed quality smoothly (preferring <=720p before jumping to 360p)
+                val fallback = pickFallbackQuality(details?.qualityOptions.orEmpty(), currentQuality?.height)
+
+                if (fallback != null) {
+                    Log.w(TAG, "Auto-switching to fallback quality ${fallback.label} (${fallback.codec})")
+                    audioCandidateIndex = 0
+                    switchQuality(fallback)
+                    return
+                }
             }
 
-            // 2. Step down to the next unfailed quality smoothly (preferring <=720p before jumping to 360p)
-            val fallback = pickFallbackQuality(details?.qualityOptions.orEmpty(), currentQuality?.height)
-
-            if (fallback != null) {
-                Log.w(TAG, "Auto-switching to fallback quality ${fallback.label} (${fallback.codec})")
-                audioCandidateIndex = 0
-                switchQuality(fallback)
-                return
-            }
-
-            // 3. Last resort: re-extract fresh StreamInfo URLs once (handles expired/IP-bound 403 URLs)
+            // 3. Re-extract immediately using a different InnerTube client (handles 403/Kids blocks)
             val lastUrl = _uiState.value.lastVideoUrl
-            if (!hasRetriedExtraction && !lastUrl.isNullOrBlank()) {
-                hasRetriedExtraction = true
+            if (extractionClientRetryCount < MAX_EXTRACTION_CLIENT_RETRIES && !lastUrl.isNullOrBlank()) {
+                if (!sourceClient.isNullOrBlank()) {
+                    failedClients.add(sourceClient)
+                }
+                val preferH264Next = if (isHttp403) {
+                    currentPreferCompatibleH264
+                } else {
+                    currentPreferCompatibleH264 ||
+                        (currentQuality != null && (currentQuality.codec.contains("AV1", true) ||
+                            currentQuality.codec.contains("VP9", true) || currentQuality.isVideoOnly))
+                }
+                currentPreferCompatibleH264 = preferH264Next
+                extractionClientRetryCount++
                 failedQualityIds.clear()
                 audioCandidateIndex = 0
-                Log.w(TAG, "Re-extracting fresh StreamInfo for $lastUrl at ${currentPos}ms")
+                Log.w(
+                    TAG,
+                    "Re-extracting with alternate client (retry $extractionClientRetryCount/$MAX_EXTRACTION_CLIENT_RETRIES, " +
+                        "preferH264=$preferH264Next, excluded=$failedClients) for $lastUrl at ${currentPos}ms"
+                )
                 loadJob?.cancel()
                 relatedLoadJob?.cancel()
                 exoPlayer?.apply {
+                    playWhenReady = false
                     stop()
                     clearMediaItems()
                 }
@@ -802,19 +1148,20 @@ class CleanTuberPlayerManager(
                     it.copy(
                         currentVideo = null,
                         selectedQuality = null,
+                        availableQualityOptions = emptyList(),
                         isLoading = true,
                         isPlaying = false,
                         errorMessage = null
                     )
                 }
-                val retryAlternateClient = !currentPreferAlternateClient
-                currentPreferAlternateClient = retryAlternateClient
+                currentPreferAlternateClient = true
                 loadJob = scope.launch {
                     loadAndStartExtraction(
                         videoUrl = lastUrl,
                         resumePositionMs = currentPos,
                         requestId = requestId,
-                        preferAlternateClient = retryAlternateClient
+                        preferAlternateClient = true,
+                        preferCompatibleH264 = preferH264Next
                     )
                 }
                 startExtractionWatchdog(requestId)
@@ -824,7 +1171,11 @@ class CleanTuberPlayerManager(
             _uiState.update {
                 it.copy(
                     isLoading = false,
-                    errorMessage = "Lỗi phát video: ${error.errorCodeName}"
+                    errorMessage = if (isHttp403) {
+                        "Luồng phát bị từ chối (HTTP 403). Hãy thử tải lại video."
+                    } else {
+                        "Lỗi phát video: ${error.errorCodeName}"
+                    }
                 )
             }
         }
@@ -837,6 +1188,9 @@ class CleanTuberPlayerManager(
             var lastBufferedPos = exoPlayer?.bufferedPosition ?: 0L
             var stalledMs = 0L
             var totalBufferingMs = 0L
+            val isLongVideo = (_uiState.value.currentVideo?.durationSeconds ?: 0L) >= LONG_VIDEO_DURATION_SECONDS
+            val stallTimeoutMs = if (isLongVideo) LONG_VIDEO_BUFFERING_TIMEOUT_MS else BUFFERING_STALL_TIMEOUT_MS
+            val initialPrepareTimeoutMs = if (isLongVideo) LONG_VIDEO_BUFFERING_TIMEOUT_MS else INITIAL_PREPARE_TIMEOUT_MS
 
             while (isActive) {
                 delay(BUFFERING_POLL_INTERVAL_MS)
@@ -852,8 +1206,9 @@ class CleanTuberPlayerManager(
                 val currentBytes = bytesTransferredCounter.get()
                 val currentBufferedPos = player.bufferedPosition
                 val hasBufferAdvance = currentBufferedPos > lastBufferedPos + MIN_BUFFERED_ADVANCE_MS
-                val hasByteAdvance = currentBytes - lastBytes >= MIN_BYTE_PROGRESS_PER_POLL
-                if (hasBufferAdvance || hasByteAdvance) {
+                val hasByteAdvance = currentBytes > lastBytes
+                val isReceivingData = hasBufferAdvance || hasByteAdvance
+                if (isReceivingData) {
                     lastBytes = currentBytes
                     lastBufferedPos = currentBufferedPos
                     stalledMs = 0L
@@ -862,8 +1217,10 @@ class CleanTuberPlayerManager(
                 }
                 totalBufferingMs += BUFFERING_POLL_INTERVAL_MS
 
-                val isStalled = stalledMs >= BUFFERING_STALL_TIMEOUT_MS
-                val isInitialPrepareTooSlow = player.currentPosition == 0L && totalBufferingMs >= INITIAL_PREPARE_TIMEOUT_MS
+                val isStalled = !isReceivingData && stalledMs >= stallTimeoutMs
+                val isInitialPrepareTooSlow = !isReceivingData &&
+                    player.currentPosition == 0L &&
+                    totalBufferingMs >= initialPrepareTimeoutMs
                 if (!isStalled && !isInitialPrepareTooSlow) continue
                 break
             }
@@ -903,23 +1260,33 @@ class CleanTuberPlayerManager(
                 if (alternateAudioApplied) return@launch
             }
 
-            val fallbackQuality = pickFallbackQuality(details.qualityOptions, selected?.height)
+            val fallbackQuality = pickFallbackQuality(
+                options = details.qualityOptions,
+                failedHeight = selected?.height,
+                preferH264OrMuxed = position == 0L || selected?.isVideoOnly == true
+            )
             if (fallbackQuality != null && bufferingFallbackAttempts < MAX_BUFFERING_FALLBACKS) {
                 bufferingFallbackAttempts++
                 bufferingWatchdogJob = null
                 audioCandidateIndex = 0
-                Log.w(TAG, "Buffering recovery ${bufferingFallbackAttempts}/$MAX_BUFFERING_FALLBACKS: switching to ${fallbackQuality.label} for $mediaId")
+                Log.w(TAG, "Buffering recovery ${bufferingFallbackAttempts}/$MAX_BUFFERING_FALLBACKS: switching to ${fallbackQuality.label} (${fallbackQuality.codec}, videoOnly=${fallbackQuality.isVideoOnly}) for $mediaId")
                 switchQuality(fallbackQuality)
                 return@launch
             }
 
             val lastUrl = state.lastVideoUrl
-            if (!hasRetriedExtraction && !lastUrl.isNullOrBlank()) {
-                hasRetriedExtraction = true
+            if (extractionClientRetryCount < MAX_EXTRACTION_CLIENT_RETRIES && !lastUrl.isNullOrBlank()) {
+                if (!details.sourceClient.isNullOrBlank()) {
+                    failedClients.add(details.sourceClient)
+                }
+                currentPreferCompatibleH264 = true
+                extractionClientRetryCount++
                 failedQualityIds.clear()
                 audioCandidateIndex = 0
                 bufferingWatchdogJob = null
                 relatedLoadJob?.cancel()
+                stopProgressLoop()
+                player.playWhenReady = false
                 player.stop()
                 player.clearMediaItems()
                 val requestId = ++playbackRequestId
@@ -934,16 +1301,22 @@ class CleanTuberPlayerManager(
                     )
                 }
                 loadJob?.cancel()
-                val retryAlternateClient = !currentPreferAlternateClient
-                currentPreferAlternateClient = retryAlternateClient
+                currentPreferAlternateClient = true
                 loadJob = scope.launch {
-                    loadAndStartExtraction(lastUrl, position, requestId, preferAlternateClient = retryAlternateClient)
+                    loadAndStartExtraction(
+                        videoUrl = lastUrl,
+                        resumePositionMs = position,
+                        requestId = requestId,
+                        preferAlternateClient = true,
+                        preferCompatibleH264 = true
+                    )
                 }
                 startExtractionWatchdog(requestId)
                 return@launch
             }
 
             bufferingWatchdogJob = null
+            player.playWhenReady = false
             player.stop()
             _uiState.update {
                 if (it.currentVideo?.videoId != mediaId) it
@@ -954,9 +1327,10 @@ class CleanTuberPlayerManager(
 
     private fun pickFallbackQuality(
         options: List<VideoQualityOption>,
-        failedHeight: Int?
+        failedHeight: Int?,
+        preferH264OrMuxed: Boolean = false
     ): VideoQualityOption? {
-        val candidates = options.filterNot { it.id in failedQualityIds }
+        val candidates = options.filterNot { it.id in failedQualityIds || it.isAdaptiveTrack || it.url.isBlank() }
         if (candidates.isEmpty()) return null
         val lowerCandidates = if (failedHeight != null) {
             candidates.filter { it.height < failedHeight }
@@ -965,10 +1339,99 @@ class CleanTuberPlayerManager(
         }
         val pool = lowerCandidates.ifEmpty { candidates }
         return pool.sortedWith(
-            compareByDescending<VideoQualityOption> { it.height }
-                .thenByDescending { if (!it.isVideoOnly) 1 else 0 }
-                .thenByDescending { if (it.fps <= 30) 1 else 0 }
+            if (preferH264OrMuxed) {
+                compareByDescending<VideoQualityOption> { if (!it.isVideoOnly) 1 else 0 }
+                    .thenByDescending { if (it.codec.equals("H.264", ignoreCase = true)) 1 else 0 }
+                    .thenByDescending { it.height }
+                    .thenByDescending { if (it.fps <= 30) 1 else 0 }
+            } else {
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { if (!it.isVideoOnly) 1 else 0 }
+                    .thenByDescending { if (it.fps <= 30) 1 else 0 }
+            }
         ).firstOrNull()
+    }
+
+    private fun summarizeStreamUrl(rawUrl: String?): String {
+        if (rawUrl.isNullOrBlank()) return "none"
+        return runCatching {
+            val uri = Uri.parse(rawUrl)
+            "host=${uri.host} c=${uri.getQueryParameter("c") ?: "-"} itag=${uri.getQueryParameter("itag") ?: "-"} mime=${uri.getQueryParameter("mime") ?: "-"}"
+        }.getOrDefault("invalid")
+    }
+
+    private val qualityAnalyticsListener = object : AnalyticsListener {
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?
+        ) {
+            val video = _uiState.value.currentVideo
+            Log.d(
+                QUALITY_TAG,
+                "videoInput videoId=${video?.videoId} isLive=${video?.isLive} " +
+                    "size=${format.width}x${format.height} fps=${format.frameRate} " +
+                    "mime=${format.sampleMimeType} codecs=${format.codecs} " +
+                    "bitrate=${format.bitrate.coerceAtLeast(0) / 1000}kbps " +
+                    "decoder=$currentDecoderName sourceClient=${video?.sourceClient ?: "unknown"} manifest=$currentManifestType"
+            )
+        }
+
+        override fun onVideoSizeChanged(
+            eventTime: AnalyticsListener.EventTime,
+            videoSize: VideoSize
+        ) {
+            val video = _uiState.value.currentVideo
+            Log.d(
+                QUALITY_TAG,
+                "videoSize videoId=${video?.videoId} isLive=${video?.isLive} " +
+                    "rendered=${videoSize.width}x${videoSize.height} ratio=${videoSize.pixelWidthHeightRatio} " +
+                    "decoder=$currentDecoderName sourceClient=${video?.sourceClient ?: "unknown"} manifest=$currentManifestType"
+            )
+        }
+
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long
+        ) {
+            currentDecoderName = decoderName
+            Log.d(
+                QUALITY_TAG,
+                "videoDecoder videoId=${_uiState.value.currentVideo?.videoId} decoder=$decoderName initMs=$initializationDurationMs"
+            )
+        }
+
+        override fun onAudioDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long
+        ) {
+            Log.d(
+                TAG,
+                "audioDecoder videoId=${_uiState.value.currentVideo?.videoId} decoder=$decoderName initMs=$initializationDurationMs"
+            )
+        }
+
+        override fun onLoadError(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData,
+            error: IOException,
+            wasCanceled: Boolean
+        ) {
+            if (wasCanceled) return
+            val httpCode = (error as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            Log.w(
+                TAG,
+                "loadError videoId=${_uiState.value.currentVideo?.videoId} " +
+                    "sourceClient=${_uiState.value.currentVideo?.sourceClient ?: "unknown"} " +
+                    "httpCode=${httpCode ?: "n/a"} trackType=${mediaLoadData.trackType} " +
+                    "url=${summarizeStreamUrl(loadEventInfo.uri.toString())} err=${error.javaClass.simpleName}: ${error.message}"
+            )
+        }
     }
 
     private fun startExtractionWatchdog(requestId: Long) {
@@ -979,27 +1442,106 @@ class CleanTuberPlayerManager(
             if (requestId != playbackRequestId || !state.isLoading || state.currentVideo != null) return@launch
             playbackRequestId++
             loadJob?.cancel()
-            Log.w(TAG, "Stream extraction timed out for request=$requestId")
+            Log.w(TAG, "Stream extraction timed out after ${EXTRACTION_TIMEOUT_MS}ms for request=$requestId")
             _uiState.update {
-                it.copy(isLoading = false, isPlaying = false, errorMessage = "Không lấy được luồng phát sau nhiều lần thử. Hãy kiểm tra kết nối rồi thử lại.")
+                it.copy(
+                    isLoading = false,
+                    isPlaying = false,
+                    errorMessage = "Kết nối tải video quá lâu. Vui lòng kiểm tra mạng hoặc thử lại."
+                )
             }
         }
     }
 
     companion object {
         private const val TAG = "CleanTuberPlayer"
+        private const val QUALITY_TAG = "CleanTuberQuality"
         private const val LOCAL_CHECKPOINT_INTERVAL_MS = 5_000L
-        private const val EXTRACTION_TIMEOUT_MS = 45_000L
-        private const val BUFFERING_POLL_INTERVAL_MS = 2_000L
-        // Require real throughput (>= 32 KB per 2s poll or >= 250 ms buffer growth) so throttled trickles recover quickly.
+        private const val PROGRESS_POLL_INTERVAL_MS = 1_000L
+        private const val EXTRACTION_TIMEOUT_MS = 12_000L
+        private const val BUFFERING_POLL_INTERVAL_MS = 1_500L
+        // Require real throughput (>= 32 KB per poll or >= 250 ms buffer growth) so throttled trickles recover quickly.
         private const val MIN_BYTE_PROGRESS_PER_POLL = 32L * 1024L
         private const val MIN_BUFFERED_ADVANCE_MS = 250L
-        private const val BUFFERING_STALL_TIMEOUT_MS = 12_000L
-        private const val INITIAL_PREPARE_TIMEOUT_MS = 22_000L
+        private const val BUFFERING_STALL_TIMEOUT_MS = 9_000L
+        private const val INITIAL_PREPARE_TIMEOUT_MS = 9_000L
+        private const val LONG_VIDEO_DURATION_SECONDS = 3_600L
+        private const val LONG_VIDEO_BUFFERING_TIMEOUT_MS = 20_000L
         private const val LONG_PLAYBACK_RESET_MS = 15_000L
         private const val MAX_BUFFERING_FALLBACKS = 2
+        private const val MAX_EXTRACTION_CLIENT_RETRIES = 3
         private const val ADAPTIVE_AUTO_ID = "adaptive_auto"
     }
 
     private val adaptiveTrackOverrides = mutableMapOf<String, TrackSelectionOverride>()
+}
+
+/**
+ * Checks device hardware video decoder availability via MediaCodecList.
+ * AV1 and VP9 are only preferred/allowed when backed by a hardware-accelerated decoder.
+ */
+@OptIn(UnstableApi::class)
+internal object VideoCodecSupport {
+    val supportsHardwareAv1: Boolean by lazy { hasHardwareDecoder(MimeTypes.VIDEO_AV1) }
+    val supportsHardwareVp9: Boolean by lazy { hasHardwareDecoder(MimeTypes.VIDEO_VP9) }
+
+    fun preferredVideoMimeTypes(): List<String> = buildList {
+        if (supportsHardwareAv1) add(MimeTypes.VIDEO_AV1)
+        if (supportsHardwareVp9) add(MimeTypes.VIDEO_VP9)
+        add(MimeTypes.VIDEO_H264)
+    }
+
+    /** Returns priority score (higher is better), or -1 if software-only AV1/VP9 must be blocked. */
+    fun codecPriority(sampleMimeType: String?, codecs: String?): Int {
+        val combined = "${sampleMimeType.orEmpty()} ${codecs.orEmpty()}".lowercase()
+        return when {
+            combined.contains("av01") || combined.contains("av1") ->
+                if (supportsHardwareAv1) 3 else -1
+            combined.contains("vp09") || combined.contains("vp9") ->
+                if (supportsHardwareVp9) 2 else -1
+            combined.contains("avc") || combined.contains("h264") -> 1
+            else -> 0
+        }
+    }
+
+    private val hardwareDecoderCache: Map<String, Boolean> by lazy {
+        runCatching {
+            buildMap {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.forEach { info ->
+                    if (!info.isEncoder) {
+                        put(info.name.lowercase(), isHardwareDecoderInfo(info))
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun isHardwareAcceleratedDecoder(codecName: String): Boolean {
+        hardwareDecoderCache[codecName.lowercase()]?.let { return it }
+        val lower = codecName.lowercase()
+        return !lower.startsWith("omx.google.") &&
+            !lower.startsWith("c2.android.") &&
+            !lower.startsWith("omx.ffmpeg.") &&
+            !lower.contains(".sw.") &&
+            !lower.contains(".software") &&
+            !lower.endsWith(".sw")
+    }
+
+    private fun hasHardwareDecoder(mimeType: String): Boolean {
+        return runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+                    isHardwareDecoderInfo(info)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun isHardwareDecoderInfo(info: MediaCodecInfo): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isHardwareAccelerated && !info.isSoftwareOnly
+        } else {
+            isHardwareAcceleratedDecoder(info.name)
+        }
+    }
 }

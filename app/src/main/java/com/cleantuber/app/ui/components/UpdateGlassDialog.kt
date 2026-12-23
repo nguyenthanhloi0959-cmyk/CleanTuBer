@@ -13,15 +13,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -37,15 +33,10 @@ fun UpdateGlassDialog(
     downloadState: DownloadState,
     hazeState: HazeState,
     onUpdateNow: () -> Unit,
-    onInstallDownloaded: (java.io.File) -> Unit,
     onDismiss: () -> Unit
 ) {
     Dialog(
-        onDismissRequest = {
-            if (downloadState !is DownloadState.Downloading) {
-                onDismiss()
-            }
-        },
+        onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Column(
@@ -90,58 +81,19 @@ fun UpdateGlassDialog(
                 )
             }
 
-            when (downloadState) {
-                is DownloadState.Downloading -> {
-                    Spacer(modifier = Modifier.height(16.dp))
-                    val percent = (downloadState.progress * 100).toInt().coerceIn(0, 100)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Đang tải APK...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        Text(
-                            text = "$percent%",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { downloadState.progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = MaterialTheme.colorScheme.secondary,
-                        trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                    )
-                }
+            Text(
+                text = "Bản cập nhật sẽ mở trên trang GitHub Releases bằng trình duyệt để bạn tải xuống an toàn.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
-                is DownloadState.Failed -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = downloadState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                is DownloadState.Completed -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "Đã tải xong! Nếu chưa cấp quyền cài đặt từ nguồn không xác định, hãy cấp quyền rồi bấm Cài đặt ngay.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                }
-
-                DownloadState.Idle -> Unit
+            if (downloadState is DownloadState.Failed) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = downloadState.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -152,20 +104,13 @@ fun UpdateGlassDialog(
             ) {
                 OutlinedButton(
                     onClick = onDismiss,
-                    enabled = downloadState !is DownloadState.Downloading,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Để sau")
                 }
 
                 Button(
-                    onClick = {
-                        when (downloadState) {
-                            is DownloadState.Completed -> onInstallDownloaded(downloadState.apkFile)
-                            else -> onUpdateNow()
-                        }
-                    },
-                    enabled = downloadState !is DownloadState.Downloading,
+                    onClick = onUpdateNow,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.secondary,
                         contentColor = MaterialTheme.colorScheme.onSecondary
@@ -173,11 +118,7 @@ fun UpdateGlassDialog(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = if (downloadState is DownloadState.Completed) {
-                            "Cài đặt ngay"
-                        } else {
-                            "Cập nhật ngay"
-                        },
+                        text = "Mở trang tải về",
                         fontWeight = FontWeight.Bold
                     )
                 }

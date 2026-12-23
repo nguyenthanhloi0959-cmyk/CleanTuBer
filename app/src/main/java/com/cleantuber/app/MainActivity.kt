@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,19 +36,20 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cleantuber.app.data.auth.YouTubeLoginScreen
 import com.cleantuber.app.data.update.AppUpdateInfo
-import com.cleantuber.app.data.update.DownloadState
 import com.cleantuber.app.data.update.UpdateCheckResult
 import com.cleantuber.app.ui.components.CleanTuberTopBar
 import com.cleantuber.app.ui.components.FloatingGlassBottomBar
 import com.cleantuber.app.ui.components.GlassNavTabItem
 import com.cleantuber.app.ui.components.UpdateGlassDialog
 import com.cleantuber.app.ui.components.UnsubscribeConfirmationDialog
+import com.cleantuber.app.ui.player.ExoPlayerSurface
 import com.cleantuber.app.ui.player.PlayerOverlayScreen
 import com.cleantuber.app.ui.screens.HomeScreen
 import com.cleantuber.app.ui.screens.ChannelScreen
@@ -85,12 +87,37 @@ class MainActivity : ComponentActivity() {
         if (app.settingsManager.settings.value.autoPipOnLeave) enterPipIfPlaying()
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as CleanTuberApp).playerManager.onAppForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isInPictureInPictureMode && !isChangingConfigurations) {
+            (application as CleanTuberApp).playerManager.onAppForegroundChanged(false)
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations) {
+            val playerManager = (application as CleanTuberApp).playerManager
+            if (!playerManager.uiState.value.isPlaying) {
+                playerManager.release()
+            }
+        }
+        super.onDestroy()
+    }
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipModeState = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            (application as CleanTuberApp).playerManager.onAppForegroundChanged(true)
+        }
     }
 
     private fun enterPipIfPlaying() {
@@ -98,7 +125,14 @@ class MainActivity : ComponentActivity() {
         val state = playerManager.uiState.value
         if (state.currentVideo != null && state.isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             playerManager.buildPipParams()?.let { params ->
-                enterPictureInPictureMode(params)
+                // Switch to PiP full-bleed UI before the system captures its transition snapshot.
+                isInPipModeState = true
+                try {
+                    val entered = enterPictureInPictureMode(params)
+                    if (!entered) isInPipModeState = false
+                } catch (_: Exception) {
+                    isInPipModeState = false
+                }
             }
         }
     }
@@ -248,17 +282,11 @@ private fun CleanTuberRoot(
         }
     }
 
-    LaunchedEffect(downloadState) {
-        val completed = downloadState as? DownloadState.Completed
-        if (completed != null) {
-            app.apkInstaller.installApk(context, completed.apkFile)
-        }
-    }
-
     val hazeState = remember { HazeState() }
     val hasActivePlayer = playerState.currentVideo != null ||
         playerState.isLoading ||
-        playerState.errorMessage != null
+        playerState.errorMessage != null ||
+        playerState.isMadeForKids
 
     val navTabs = remember {
         MainTab.entries.map { GlassNavTabItem(it, it.label, it.icon) }
@@ -300,7 +328,23 @@ private fun CleanTuberRoot(
         closeSearch()
     }
 
-    LiquidGlassBackground {
+    if (isInPipMode) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            if (hasActivePlayer) {
+                val exoPlayer = remember(app.playerManager) { app.playerManager.getOrCreatePlayer() }
+                ExoPlayerSurface(
+                    exoPlayer = exoPlayer,
+                    zoomToFill = false,
+                    keepScreenOn = playerState.isPlaying,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    } else LiquidGlassBackground {
         if (showLogin) {
             YouTubeLoginScreen(
                 authManager = app.authManager,
@@ -527,12 +571,9 @@ private fun CleanTuberRoot(
                 downloadState = downloadState,
                 hazeState = hazeState,
                 onUpdateNow = {
-                    scope.launch {
-                        app.apkInstaller.downloadApk(info.apkDownloadUrl, info.apkName)
+                    if (app.apkInstaller.openReleasePage(context, info.releasePageUrl)) {
+                        pendingUpdateInfo = null
                     }
-                },
-                onInstallDownloaded = { apkFile ->
-                    app.apkInstaller.installApk(context, apkFile)
                 },
                 onDismiss = {
                     pendingUpdateInfo = null
