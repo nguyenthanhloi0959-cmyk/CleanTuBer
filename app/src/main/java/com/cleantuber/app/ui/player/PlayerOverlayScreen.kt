@@ -14,6 +14,9 @@ import android.view.OrientationEventListener
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -34,18 +37,21 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -76,6 +82,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -83,10 +90,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -94,10 +106,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.text.HtmlCompat
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -111,6 +126,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.cleantuber.app.BuildConfig
 import com.cleantuber.app.R
 import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.RelatedVideoItem
@@ -118,10 +134,12 @@ import com.cleantuber.app.data.repository.VideoQualityOption
 import com.cleantuber.app.data.repository.VideoStreamRepository
 import com.cleantuber.app.data.repository.YouTubeFeedRepository
 import com.cleantuber.app.player.CleanTuberPlayerManager
+import com.cleantuber.app.player.Phase1DebugLane
 import com.cleantuber.app.player.PlaybackProgress
 import com.cleantuber.app.player.PlayerUiState
 import com.cleantuber.app.ui.components.VideoCard
 import com.cleantuber.app.ui.theme.LiquidGlassBackground
+import com.cleantuber.app.ui.theme.LocalIsDarkTheme
 import com.cleantuber.app.ui.theme.liquidGlass
 import com.cleantuber.app.ui.theme.liquidGlassCard
 import dev.chrisbanes.haze.HazeState
@@ -139,6 +157,7 @@ fun PlayerOverlayScreen(
     hazeState: HazeState,
     isExpanded: Boolean,
     isInPipMode: Boolean,
+    showDebugStatsOverlay: Boolean = false,
     onExpandChange: (Boolean) -> Unit,
     onEnterPip: () -> Unit,
     onRelatedVideoClick: (String) -> Unit,
@@ -158,7 +177,11 @@ fun PlayerOverlayScreen(
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showDescription by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
-    var seekFeedbackText by remember { mutableStateOf<String?>(null) }
+    var doubleTapSide by remember { mutableIntStateOf(0) } // -1=left, 1=right, 0=none
+    var doubleTapSeconds by remember { mutableIntStateOf(0) }
+    var doubleTapTrigger by remember { mutableIntStateOf(0) }
+    var osdSeekDeltaSeconds by remember { mutableIntStateOf(0) }
+    var osdSeekTrigger by remember { mutableIntStateOf(0) }
     var showLandscapeSuggestions by remember { mutableStateOf(false) }
     var zoomToFill by remember { mutableStateOf(false) }
     var zoomFeedbackText by remember { mutableStateOf<String?>(null) }
@@ -173,10 +196,18 @@ fun PlayerOverlayScreen(
         }
     }
 
-    LaunchedEffect(seekFeedbackText) {
-        if (seekFeedbackText != null) {
-            delay(700L)
-            seekFeedbackText = null
+    LaunchedEffect(doubleTapTrigger) {
+        if (doubleTapTrigger > 0) {
+            delay(750L)
+            doubleTapSide = 0
+            doubleTapSeconds = 0
+        }
+    }
+
+    LaunchedEffect(osdSeekTrigger) {
+        if (osdSeekTrigger > 0) {
+            delay(850L)
+            osdSeekDeltaSeconds = 0
         }
     }
 
@@ -439,10 +470,25 @@ fun PlayerOverlayScreen(
                         detectTapGestures(
                             onTap = { showControls = !showControls },
                             onDoubleTap = { offset ->
-                                val isLeftHalf = offset.x < size.width / 2f
-                                val deltaMs = if (isLeftHalf) -10_000L else 10_000L
-                                playerManager.seekBy(deltaMs)
-                                seekFeedbackText = if (isLeftHalf) "-10 giây" else "+10 giây"
+                                val leftLimit = size.width * 0.38f
+                                val rightLimit = size.width * 0.62f
+                                when {
+                                    offset.x < leftLimit -> {
+                                        playerManager.seekBy(-10_000L)
+                                        doubleTapSeconds = if (doubleTapSide == -1) doubleTapSeconds + 10 else 10
+                                        doubleTapSide = -1
+                                        doubleTapTrigger++
+                                    }
+                                    offset.x > rightLimit -> {
+                                        playerManager.seekBy(10_000L)
+                                        doubleTapSeconds = if (doubleTapSide == 1) doubleTapSeconds + 10 else 10
+                                        doubleTapSide = 1
+                                        doubleTapTrigger++
+                                    }
+                                    else -> {
+                                        playerManager.togglePlayPause()
+                                    }
+                                }
                             }
                         )
                     }
@@ -497,26 +543,48 @@ fun PlayerOverlayScreen(
                         onOpenSpeed = { showSpeedSheet = true },
                         onEnterPip = onEnterPip,
                         onPlayNext = { playerManager.playNextRelated() },
-                        onPlayPrevious = { playerManager.playPrevious() }
+                        onPlayPrevious = { playerManager.playPrevious() },
+                        onOsdSeek = { deltaSec ->
+                            osdSeekDeltaSeconds = if (osdSeekDeltaSeconds != 0 && (osdSeekDeltaSeconds > 0) == (deltaSec > 0)) {
+                                osdSeekDeltaSeconds + deltaSec
+                            } else {
+                                deltaSec
+                            }
+                            osdSeekTrigger++
+                        }
                     )
                 }
 
-                seekFeedbackText?.let { label ->
+                // Pure Compose YouTube-style double-tap arc ripple + 3 animated chevrons (NO Haze, does NOT block center).
+                if (doubleTapSide != 0 && doubleTapSeconds > 0) {
+                    YouTubeDoubleTapSeekOverlay(
+                        isLeft = doubleTapSide == -1,
+                        seconds = doubleTapSeconds,
+                        trigger = doubleTapTrigger,
+                        modifier = Modifier.matchParentSize()
+                    )
+                }
+
+                // Compact red pill placed low above the seekbar for OSD -10/+10 button feedback (never covers center).
+                if (osdSeekDeltaSeconds != 0) {
+                    val isForward = osdSeekDeltaSeconds > 0
                     Box(
                         modifier = Modifier
-                            .align(Alignment.Center)
-                            .liquidGlass(
-                                shape = RoundedCornerShape(20.dp),
-                                containerAlpha = 0.72f,
-                                forceDarkOverlay = true
+                            .align(if (isForward) Alignment.BottomEnd else Alignment.BottomStart)
+                            .padding(
+                                start = 18.dp,
+                                end = 18.dp,
+                                bottom = if (isFullscreen) 78.dp else 46.dp
                             )
-                            .padding(horizontal = 18.dp, vertical = 9.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(YOUTUBE_RED)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = label,
+                            text = if (isForward) "+${osdSeekDeltaSeconds}s" else "${osdSeekDeltaSeconds}s",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
+                            fontSize = 11.sp
                         )
                     }
                 }
@@ -536,6 +604,29 @@ fun PlayerOverlayScreen(
                                 forceDarkOverlay = true
                             )
                             .padding(horizontal = 14.dp, vertical = 9.dp)
+                    )
+                }
+
+                uiState.fallbackNotice?.let { notice ->
+                    Text(
+                        text = notice,
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.78f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+
+                if (BuildConfig.DEBUG && showDebugStatsOverlay) {
+                    Phase1StatsForNerdsOverlay(
+                        playerManager = playerManager,
+                        isFullscreen = isFullscreen,
+                        modifier = Modifier.align(Alignment.BottomEnd)
                     )
                 }
             }
@@ -746,7 +837,7 @@ fun PlayerOverlayScreen(
                                 ) {
                                     PlayerActionChip(
                                         icon = Icons.Default.Settings,
-                                        label = uiState.selectedQuality?.label ?: "Chất lượng",
+                                        label = formatUiQualityLabel(uiState.selectedQuality, uiState.activeFormatIsHdr, fallback = "Chất lượng"),
                                         enabled = uiState.availableQualityOptions.ifEmpty { details.qualityOptions }.isNotEmpty(),
                                         onClick = { showQualitySheet = true }
                                     )
@@ -868,29 +959,75 @@ fun PlayerOverlayScreen(
         val qualities = uiState.currentVideo?.let { details ->
             uiState.availableQualityOptions.ifEmpty { details.qualityOptions }
         }.orEmpty()
-        ModalBottomSheet(
-            onDismissRequest = { showQualitySheet = false },
-            containerColor = Color.Transparent,
-            dragHandle = null
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .liquidGlass(
-                        hazeState = null,
-                        shape = RoundedCornerShape(24.dp),
-                        containerAlpha = 0.94f
-                    )
+        val isDarkTheme = LocalIsDarkTheme.current
+        val isAdaptiveAutoSelected = uiState.selectedQuality == null ||
+            uiState.selectedQuality.id == "hls_auto" ||
+            uiState.selectedQuality.id == "dash_auto" ||
+            uiState.selectedQuality.id == "adaptive_auto"
+        // Guarantee identical label across header, checked row, and button chip.
+        // For Auto/adaptive modes, prefer the real Media3 format label.
+        val currentQualityDisplay = if (isAdaptiveAutoSelected) {
+            uiState.activeQualityLabel?.takeIf { it.isNotBlank() }
+                ?: formatUiQualityLabel(uiState.selectedQuality, uiState.activeFormatIsHdr, fallback = "Auto")
+        } else {
+            formatUiQualityLabel(uiState.selectedQuality, uiState.activeFormatIsHdr, fallback = "Auto")
+        }
+        if (isFullscreen) {
+            // Centered theme-aware card over fullscreen video: NO Haze over SurfaceView, high opacity + subtle border.
+            Dialog(
+                onDismissRequest = { showQualitySheet = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
             ) {
-                QualitySelectorSheetContent(
-                    qualities = qualities,
-                    selectedQuality = uiState.selectedQuality,
-                    onSelect = { option ->
-                        playerManager.switchQuality(option)
-                        showQualitySheet = false
-                    }
-                )
+                Box(
+                    modifier = Modifier
+                        .widthIn(min = 280.dp, max = 380.dp)
+                        .heightIn(max = 360.dp)
+                        .liquidGlass(
+                            hazeState = null,
+                            shape = RoundedCornerShape(20.dp),
+                            containerAlpha = if (isDarkTheme) 0.95f else 0.97f
+                        )
+                ) {
+                    QualitySelectorSheetContent(
+                        qualities = qualities,
+                        selectedQuality = uiState.selectedQuality,
+                        currentQualityLabel = currentQualityDisplay,
+                        activeFormatIsHdr = uiState.activeFormatIsHdr,
+                        onSelect = { option ->
+                            playerManager.switchQuality(option)
+                            showQualitySheet = false
+                        }
+                    )
+                }
+            }
+        } else {
+            // Portrait Liquid Glass bottom sheet (SurfaceView stays completely outside hazeSource).
+            ModalBottomSheet(
+                onDismissRequest = { showQualitySheet = false },
+                containerColor = Color.Transparent,
+                dragHandle = null
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .liquidGlass(
+                            hazeState = null,
+                            shape = RoundedCornerShape(20.dp),
+                            containerAlpha = if (isDarkTheme) 0.94f else 0.96f
+                        )
+                ) {
+                    QualitySelectorSheetContent(
+                        qualities = qualities,
+                        selectedQuality = uiState.selectedQuality,
+                        currentQualityLabel = currentQualityDisplay,
+                        activeFormatIsHdr = uiState.activeFormatIsHdr,
+                        onSelect = { option ->
+                            playerManager.switchQuality(option)
+                            showQualitySheet = false
+                        }
+                    )
+                }
             }
         }
     }
@@ -958,11 +1095,12 @@ private fun YouTubePlayerOsd(
     onOpenSpeed: () -> Unit,
     onEnterPip: () -> Unit,
     onPlayNext: () -> Unit,
-    onPlayPrevious: () -> Unit
+    onPlayPrevious: () -> Unit,
+    onOsdSeek: (Int) -> Unit = {}
 ) {
     val progress by playerManager.progressState.collectAsState()
     val hasNext = uiState.currentVideo?.relatedVideos?.isNotEmpty() == true
-    val qualityText = uiState.selectedQuality?.label ?: "Auto"
+    val qualityText = formatUiQualityLabel(uiState.selectedQuality, uiState.activeFormatIsHdr, fallback = "Auto")
 
     Box(
         modifier = Modifier
@@ -1112,7 +1250,10 @@ private fun YouTubePlayerOsd(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .clickable { playerManager.seekBy(-10_000L) }
+                    .clickable {
+                        playerManager.seekBy(-10_000L)
+                        onOsdSeek(-10)
+                    }
                     .padding(4.dp)
             )
 
@@ -1149,7 +1290,10 @@ private fun YouTubePlayerOsd(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .clickable { playerManager.seekBy(10_000L) }
+                    .clickable {
+                        playerManager.seekBy(10_000L)
+                        onOsdSeek(10)
+                    }
                     .padding(4.dp)
             )
 
@@ -1319,6 +1463,27 @@ private fun YouTubeSeekBar(
             },
         contentAlignment = Alignment.Center
     ) {
+        if (isDragging) {
+            val deltaSeconds = (((dragFraction - actualFraction) * duration) / 1000f).toInt()
+            if (deltaSeconds != 0) {
+                val align = if (deltaSeconds >= 0) Alignment.TopEnd else Alignment.TopStart
+                Box(
+                    modifier = Modifier
+                        .align(align)
+                        .padding(bottom = 26.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(YOUTUBE_RED)
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (deltaSeconds > 0) "+${deltaSeconds}s" else "${deltaSeconds}s",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+        }
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1497,57 +1662,206 @@ private fun FloatingGlassMiniPlayer(
 private fun QualitySelectorSheetContent(
     qualities: List<VideoQualityOption>,
     selectedQuality: VideoQualityOption?,
+    currentQualityLabel: String,
+    activeFormatIsHdr: Boolean,
     onSelect: (VideoQualityOption) -> Unit
 ) {
+    val isDarkTheme = LocalIsDarkTheme.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 14.dp, bottom = 20.dp)
+            .padding(top = 10.dp, bottom = 14.dp)
     ) {
-        Text(
-            text = "Chất lượng video",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+        // Drag handle (36dp x 4dp) adapting to Light/Dark theme
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .width(36.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                        alpha = if (isDarkTheme) 0.40f else 0.35f
+                    )
+                )
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Chất lượng video hiện tại",
+                color = MaterialTheme.colorScheme.onBackground,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = " • $currentQualityLabel",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
 
-        LazyColumn {
+        LazyColumn(modifier = Modifier.fillMaxWidth()) {
             itemsIndexed(
                 items = qualities,
                 key = { index, option -> "${option.id}_$index" }
             ) { _, option ->
                 val isSelected = option.id == selectedQuality?.id
+                val rowLabel = formatUiQualityLabel(
+                    option = option,
+                    activeFormatIsHdr = if (isSelected) activeFormatIsHdr else option.isHdr,
+                    fallback = option.label
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clickable { onSelect(option) }
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(
-                            text = option.label,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                    }
+                    Text(
+                        text = rowLabel,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        fontSize = 15.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
                     if (isSelected) {
                         Icon(
                             imageVector = Icons.Default.Check,
                             contentDescription = "Đang chọn",
-                            tint = MaterialTheme.colorScheme.secondary
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Single shared UI quality label formatter used across menu rows, header, OSD pill, and video action chip.
+ * Ensures zero raw keys (hd1440, large, medium, small, tiny) ever leak to the UI and HDR matches real output.
+ */
+private fun formatUiQualityLabel(
+    option: VideoQualityOption?,
+    activeFormatIsHdr: Boolean,
+    fallback: String = "Auto"
+): String {
+    if (option == null) return fallback
+    val effectiveHdr = option.isHdr && activeFormatIsHdr
+    return option.displayLabelWithHdr(effectiveHdr)
+}
+
+/**
+ * Pure Compose YouTube-style double-tap seek feedback (arc ripple + 3 animated chevrons + accumulated seconds).
+ * Does NOT use Haze over SurfaceView and stays strictly on the tapped side without covering center controls.
+ */
+@Composable
+private fun YouTubeDoubleTapSeekOverlay(
+    isLeft: Boolean,
+    seconds: Int,
+    trigger: Int,
+    modifier: Modifier = Modifier
+) {
+    val rippleProgress = remember { Animatable(0f) }
+    val chevronPhase = remember { Animatable(0f) }
+
+    LaunchedEffect(trigger) {
+        rippleProgress.snapTo(0f)
+        rippleProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 550, easing = LinearEasing)
+        )
+    }
+    LaunchedEffect(trigger) {
+        chevronPhase.snapTo(0f)
+        chevronPhase.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 650, easing = LinearEasing)
+        )
+    }
+
+    Box(modifier = modifier.clipToBounds()) {
+        // Translucent curved half-moon arc ripple clipped strictly inside the player box.
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val arcWidth = size.width * 0.44f
+            val arcHeight = size.height * 1.45f
+            val topY = (size.height - arcHeight) / 2f
+            val startX = if (isLeft) -arcWidth * 0.16f else size.width - arcWidth * 0.84f
+
+            drawOval(
+                color = Color.White.copy(alpha = 0.22f * (1f - rippleProgress.value * 0.35f)),
+                topLeft = Offset(startX, topY),
+                size = Size(arcWidth, arcHeight)
+            )
+            // Expanding inner ripple ring
+            val centerX = if (isLeft) size.width * 0.18f else size.width * 0.82f
+            val maxRadius = size.width * 0.28f
+            drawCircle(
+                color = Color.White.copy(alpha = (0.18f * (1f - rippleProgress.value)).coerceAtLeast(0f)),
+                radius = maxRadius * (0.25f + 0.75f * rippleProgress.value),
+                center = Offset(centerX, size.height / 2f)
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .align(if (isLeft) Alignment.CenterStart else Alignment.CenterEnd)
+                .padding(horizontal = 36.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            // 3 sequentially animated chevrons pointing in seek direction
+            Canvas(modifier = Modifier.width(56.dp).height(20.dp)) {
+                val count = 3
+                val stepW = size.width / count
+                val cy = size.height / 2f
+                val arrowH = size.height * 0.42f
+                val arrowW = stepW * 0.46f
+                val phase = chevronPhase.value * 3f
+                val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+                for (i in 0 until count) {
+                    val order = if (isLeft) (count - 1 - i) else i
+                    val dist = kotlin.math.abs((phase % 3f) - order)
+                    val alpha = (1f - dist * 0.55f).coerceIn(0.28f, 1f)
+                    val cx = stepW * (i + 0.5f)
+                    val path = Path().apply {
+                        if (isLeft) {
+                            moveTo(cx + arrowW / 2f, cy - arrowH)
+                            lineTo(cx - arrowW / 2f, cy)
+                            lineTo(cx + arrowW / 2f, cy + arrowH)
+                        } else {
+                            moveTo(cx - arrowW / 2f, cy - arrowH)
+                            lineTo(cx + arrowW / 2f, cy)
+                            lineTo(cx - arrowW / 2f, cy + arrowH)
+                        }
+                    }
+                    drawPath(path = path, color = Color.White.copy(alpha = alpha), style = stroke)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "$seconds giây",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
@@ -1768,4 +2082,186 @@ private fun openInYouTubeApp(context: Context, videoId: String) {
 
 private fun formatSpeed(speed: Float): String {
     return if (speed % 1.0f == 0f) "${speed.toInt()}x" else "${speed}x"
+}
+
+/**
+ * Phase 1 temporary Stats for nerds overlay (BuildConfig.DEBUG only).
+ * Uses plain semi-transparent scrim (no Haze over SurfaceView) and does not alter main UI controls.
+ */
+@Composable
+private fun Phase1StatsForNerdsOverlay(
+    playerManager: CleanTuberPlayerManager,
+    isFullscreen: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val stats by playerManager.debugStats.collectAsState()
+    val safeMod = if (isFullscreen) modifier.safeDrawingPadding() else modifier
+
+    if (!stats.overlayExpanded) {
+        Box(
+            modifier = safeMod
+                .padding(end = 12.dp, bottom = if (isFullscreen) 72.dp else 44.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.Black.copy(alpha = 0.65f))
+                .clickable { playerManager.setPhase1OverlayExpanded(true) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            val tag = buildString {
+                append("DBG")
+                if (stats.lane != Phase1DebugLane.OFF) append(" ${stats.lane.shortLabel}")
+                if (stats.renderedSize != "-") append(" ${stats.renderedSize}")
+                if (stats.videoFormatIsHdr) append(" HDR")
+            }
+            Text(
+                text = tag,
+                color = if (stats.laneStatus.startsWith("NOT FOUND") || stats.laneStatus.startsWith("FAIL")) {
+                    Color(0xFFFF6B6B)
+                } else if (stats.videoFormatIsHdr) {
+                    Color(0xFFFFD166)
+                } else {
+                    Color(0xFF80ED99)
+                },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        return
+    }
+
+    Column(
+        modifier = safeMod
+            .padding(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 6.dp)
+            .fillMaxWidth(if (isFullscreen) 0.58f else 0.96f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.Black.copy(alpha = 0.84f))
+            .verticalScroll(rememberScrollState())
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Phase 1 Stats [${stats.laneStatus}]",
+                color = when {
+                    stats.laneStatus.startsWith("NOT FOUND") || stats.laneStatus.startsWith("FAIL") || stats.laneStatus.startsWith("STALL") -> Color(0xFFFF6B6B)
+                    stats.laneStatus == "MATCHED" -> Color(0xFF80ED99)
+                    else -> Color(0xFFE0E0E0)
+                },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "[X]",
+                color = Color.White,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clickable { playerManager.setPhase1OverlayExpanded(false) }
+                    .padding(horizontal = 4.dp)
+            )
+        }
+
+        // Isolated debug lanes (strict: no fallback between tiers or HDR/SDR)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Phase1DebugLane.entries.forEach { lane ->
+                val selected = stats.lane == lane
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) Color(0xFF1E88E5) else Color(0xFF2C313A))
+                        .clickable { playerManager.setPhase1DebugLane(lane) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = lane.shortLabel,
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (stats.preferDirectInnerTube) Color(0xFF8E24AA) else Color(0xFF2C313A))
+                    .clickable { playerManager.setPhase1PreferDirectInnerTube(!stats.preferDirectInnerTube) }
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (stats.preferDirectInnerTube) "Src:IT" else "Src:NP",
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (stats.simulateHttp403) Color(0xFFD32F2F) else Color(0xFF2C313A))
+                    .clickable { playerManager.setPhase1SimulateHttp403(!stats.simulateHttp403) }
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (stats.simulateHttp403) "403:ON" else "403:OFF",
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        DebugStatLine(
+            "SRC",
+            "${stats.sourceTag} itag=${stats.sourceItag} ${stats.sourceManifest} ${stats.sourceSize}@${stats.sourceFps} ${stats.sourceBitrateKbps}k hr=${stats.rawHighResCount}"
+        )
+        DebugStatLine("SRC-C", "${stats.sourceMime} | ${stats.sourceCodecs} | ${stats.sourceHdrSummary}")
+        DebugStatLine("AUD", stats.sourceAudioSummary)
+        DebugStatLine(
+            "VFMT",
+            "${stats.videoFormatSize}@${"%.1f".format(stats.videoFormatFps)} ${stats.videoFormatBitrateKbps}k ${stats.videoFormatCodecs} [${stats.videoFormatColorInfo}] hdr=${stats.videoFormatIsHdr}"
+        )
+        DebugStatLine(
+            "DOWN",
+            "${stats.downstreamSize}@${"%.1f".format(stats.downstreamFps)} ${stats.downstreamBitrateKbps}k ${stats.downstreamCodecs} [${stats.downstreamColorInfo}]"
+        )
+        DebugStatLine(
+            "DEC",
+            "${stats.decoderName} hw=${stats.isDecoderHardware ?: "?"} bw=${stats.bandwidthEstimateKbps}k rx=${"%.1f".format(stats.bytesTransferredBytes / (1024f * 1024f))}MB"
+        )
+        DebugStatLine(
+            "REND",
+            "${stats.renderedSize} r=${"%.2f".format(stats.pixelRatio)} drop=${stats.droppedFramesTotal}(${stats.lastDroppedWindow}) ${stats.playbackState} rebuf=${stats.rebufferCount} seek=${stats.seekCount}"
+        )
+        DebugStatLine("DISP", "HDR=[${stats.displayHdrTypes}] ${stats.hwProbeSummary}")
+        if (stats.lastHttpCode != null || stats.lastError != "-") {
+            DebugStatLine("ERR", "http=${stats.lastHttpCode ?: "-"} ${stats.lastError}", color = Color(0xFFFF8A80))
+        }
+    }
+}
+
+@Composable
+private fun DebugStatLine(
+    label: String,
+    value: String,
+    color: Color = Color(0xFFE6EDF3)
+) {
+    Text(
+        text = "$label: $value",
+        color = color,
+        fontSize = 9.sp,
+        lineHeight = 11.sp,
+        fontFamily = FontFamily.Monospace
+    )
 }

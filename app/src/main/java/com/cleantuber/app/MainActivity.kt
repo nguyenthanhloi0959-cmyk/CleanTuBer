@@ -1,5 +1,6 @@
 package com.cleantuber.app
 
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
@@ -204,7 +205,27 @@ private fun CleanTuberRoot(
     var subscriptionSnapshotLoaded by remember(isLoggedIn) { mutableStateOf(false) }
 
     val context = LocalContext.current
+    val activity = context as? android.app.Activity
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(isPlayerExpanded, isInPipMode) {
+        app.playerManager.onPlayerPresentationChanged(
+            expanded = isPlayerExpanded,
+            inPip = isInPipMode
+        )
+    }
+
+    // Reset window colorMode back to SDR default (API 26+ guarded) whenever not actively
+    // displaying HDR in expanded player (stopping, switching to SDR, mini-player, or PiP SDR).
+    val isActivelyRenderingHdr = isPlayerExpanded && !isInPipMode && playerState.activeFormatIsHdr
+    LaunchedEffect(activity, isActivelyRenderingHdr) {
+        val window = activity?.window ?: return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isActivelyRenderingHdr) {
+            if (window.colorMode != ActivityInfo.COLOR_MODE_DEFAULT) {
+                window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        }
+    }
 
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.collectLatest { page ->
@@ -393,6 +414,12 @@ private fun CleanTuberRoot(
                         onWifiQualityChange = app.settingsManager::setWifiVideoQuality,
                         onAudioQualityChange = app.settingsManager::setAudioQuality,
                         onAutoPipOnLeaveChange = app.settingsManager::setAutoPipOnLeave,
+                        onEnableHdrChange = { enabled ->
+                            app.settingsManager.setEnableHdr(enabled)
+                            app.playerManager.onHdrSettingChanged(enabled)
+                        },
+                        onAutoSwitchSdrInPipChange = app.settingsManager::setAutoSwitchSdrInPip,
+                        onShowDebugStatsOverlayChange = app.settingsManager::setShowDebugStatsOverlay,
                         onBack = { showSettings = false }
                     )
                 } else if (showSearch) {
@@ -551,6 +578,7 @@ private fun CleanTuberRoot(
                 hazeState = hazeState,
                 isExpanded = true,
                 isInPipMode = isInPipMode,
+                showDebugStatsOverlay = appSettings.showDebugStatsOverlay,
                 onExpandChange = { isPlayerExpanded = it },
                 onEnterPip = onEnterPip,
                 onRelatedVideoClick = playRelatedAndExpand,

@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cleantuber.app.BuildConfig
 import com.cleantuber.app.data.settings.AppSettings
 import com.cleantuber.app.data.settings.AppThemeMode
 import com.cleantuber.app.data.settings.AudioQualityPreference
@@ -47,6 +48,9 @@ fun SettingsScreen(
     onWifiQualityChange: (VideoQualityPreference) -> Unit,
     onAudioQualityChange: (AudioQualityPreference) -> Unit,
     onAutoPipOnLeaveChange: (Boolean) -> Unit,
+    onEnableHdrChange: (Boolean) -> Unit = {},
+    onAutoSwitchSdrInPipChange: (Boolean) -> Unit = {},
+    onShowDebugStatsOverlayChange: (Boolean) -> Unit = {},
     onBack: () -> Unit
 ) {
     Column(
@@ -192,6 +196,21 @@ fun SettingsScreen(
                         checked = settings.autoPipOnLeave,
                         onCheckedChange = onAutoPipOnLeaveChange
                     )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = "Bật video HDR (10-bit)",
+                        subtitle = "Mặc định tắt để ưu tiên SDR. Chỉ bật trên máy có màn hình và decoder HDR10/HLG phần cứng.",
+                        checked = settings.enableHdr,
+                        onCheckedChange = onEnableHdrChange
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = "Tự chuyển sang SDR khi ở cửa sổ nổi (PiP)",
+                        subtitle = "Tránh làm đổi màu HDR sang màn hình chính hoặc ứng dụng khác khi thu nhỏ.",
+                        checked = settings.autoSwitchSdrInPip,
+                        enabled = settings.enableHdr,
+                        onCheckedChange = onAutoSwitchSdrInPipChange
+                    )
                 }
                 Spacer(modifier = Modifier.height(16.dp))
             }
@@ -214,6 +233,21 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            if (BuildConfig.DEBUG) {
+                item {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    SettingsSectionHeader("Nâng cao (Debug)")
+                    Column(modifier = Modifier.liquidGlassCard(RoundedCornerShape(18.dp))) {
+                        SettingsSwitchRow(
+                            title = "Hiện bảng thống kê phát (Stats for nerds)",
+                            subtitle = "Chỉ khả dụng ở bản Debug. Mặc định ẩn khỏi giao diện player.",
+                            checked = settings.showDebugStatsOverlay,
+                            onCheckedChange = onShowDebugStatsOverlayChange
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -223,19 +257,31 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) }
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = if (enabled) 1f else 0.45f)
+            )
             Spacer(Modifier.height(2.dp))
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.45f)
+            )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 

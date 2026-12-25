@@ -33,7 +33,13 @@ data class AppSettings(
     val wifiVideoQuality: VideoQualityPreference = VideoQualityPreference.HIGHER_PICTURE_QUALITY,
     val audioQuality: AudioQualityPreference = AudioQualityPreference.NORMAL,
     // Mặc định tắt để chỉ vào PiP khi người dùng chủ động bấm nút cửa sổ nổi.
-    val autoPipOnLeave: Boolean = false
+    val autoPipOnLeave: Boolean = false,
+    // Mặc định tắt để Auto ưu tiên SDR, tránh làm chói toàn giao diện app.
+    val enableHdr: Boolean = false,
+    // Mặc định bật: tự chuyển tạm sang SDR khi vào cửa sổ nổi (PiP) để tránh đổi màu app ngoài.
+    val autoSwitchSdrInPip: Boolean = true,
+    // Chỉ có hiệu lực ở BuildConfig.DEBUG; mặc định tắt để không nổi đè lên video.
+    val showDebugStatsOverlay: Boolean = false
 )
 
 data class UserProfile(val customName: String = "", val avatar: String = "default:01") {
@@ -193,6 +199,21 @@ class SettingsManager(context: Context) {
         _settings.value = _settings.value.copy(autoPipOnLeave = enabled)
     }
 
+    fun setEnableHdr(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ENABLE_HDR, enabled).apply()
+        _settings.value = _settings.value.copy(enableHdr = enabled)
+    }
+
+    fun setAutoSwitchSdrInPip(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SWITCH_SDR_IN_PIP, enabled).apply()
+        _settings.value = _settings.value.copy(autoSwitchSdrInPip = enabled)
+    }
+
+    fun setShowDebugStatsOverlay(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_DEBUG_STATS_OVERLAY, enabled).apply()
+        _settings.value = _settings.value.copy(showDebugStatsOverlay = enabled)
+    }
+
     private fun loadSettings(): AppSettings {
         val theme = prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.name)
             ?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
@@ -215,7 +236,10 @@ class SettingsManager(context: Context) {
             mobileVideoQuality = mobile,
             wifiVideoQuality = wifi,
             audioQuality = audio,
-            autoPipOnLeave = prefs.getBoolean(KEY_AUTO_PIP_ON_LEAVE, false)
+            autoPipOnLeave = prefs.getBoolean(KEY_AUTO_PIP_ON_LEAVE, false),
+            enableHdr = prefs.getBoolean(KEY_ENABLE_HDR, false),
+            autoSwitchSdrInPip = prefs.getBoolean(KEY_AUTO_SWITCH_SDR_IN_PIP, true),
+            showDebugStatsOverlay = prefs.getBoolean(KEY_SHOW_DEBUG_STATS_OVERLAY, false)
         )
     }
 
@@ -255,6 +279,9 @@ class SettingsManager(context: Context) {
         private const val KEY_WIFI_VIDEO_QUALITY = "wifi_video_quality"
         private const val KEY_AUDIO_QUALITY = "audio_quality"
         private const val KEY_AUTO_PIP_ON_LEAVE = "auto_pip_on_leave"
+        private const val KEY_ENABLE_HDR = "enable_hdr"
+        private const val KEY_AUTO_SWITCH_SDR_IN_PIP = "auto_switch_sdr_in_pip"
+        private const val KEY_SHOW_DEBUG_STATS_OVERLAY = "show_debug_stats_overlay"
         private const val KEY_PROFILE_NAME = "profile_name"
         private const val KEY_PROFILE_AVATAR = "profile_avatar"
         private const val KEY_SUBSCRIBED_CHANNELS = "subscribed_channels"

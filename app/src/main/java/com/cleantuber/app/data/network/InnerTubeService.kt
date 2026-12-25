@@ -157,7 +157,11 @@ class InnerTubeService(
             PlayerClient("IOS", "20.10.4", "5")
         )
         val excludedUpper = excludedClients.map { it.uppercase() }.toSet()
-        val clients = allClients.filterNot { it.name.uppercase() in excludedUpper }
+        // Respect namespaced exclusions: NEWPIPE:VISIONOS must NOT block IT:VISIONOS.
+        val clients = allClients.filterNot { client ->
+            val raw = client.name.uppercase()
+            raw in excludedUpper || "IT:$raw" in excludedUpper || "INNERTUBE:$raw" in excludedUpper
+        }
         if (clients.isEmpty()) {
             throw IllegalStateException("Đã thử tất cả client dự phòng nhưng không lấy được luồng phát.")
         }

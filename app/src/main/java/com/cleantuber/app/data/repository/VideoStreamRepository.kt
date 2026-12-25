@@ -18,6 +18,14 @@ import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 
+enum class HdrType {
+    NONE,
+    HDR10,
+    HLG,
+    HDR10_PLUS,
+    UNKNOWN
+}
+
 data class VideoQualityOption(
     val id: String,
     val label: String,
@@ -28,14 +36,50 @@ data class VideoQualityOption(
     val url: String,
     val isVideoOnly: Boolean,
     val bitrate: Int,
-    val isAdaptiveTrack: Boolean = false
-)
+    val isAdaptiveTrack: Boolean = false,
+    val itag: Int = 0,
+    val width: Int = 0,
+    val mimeType: String = "",
+    val codecs: String = "",
+    val isHdr: Boolean = false,
+    val hdrType: HdrType = HdrType.NONE,
+    val colorTransfer: String = "",
+    val colorPrimaries: String = "",
+    val colorRange: String = "",
+    val qualityLabel: String = "",
+    val sourceTag: String = ""
+) {
+    /** Canonical quality tier (handles ultrawide e.g. 3840x1600 -> 2160, 2560x1080 -> 1440). */
+    val resolutionTier: Int
+        get() = VideoStreamRepository.inferResolutionTier(width, height)
+
+    /** Safe blacklist key: prefer itag, else full codec/profile/colorRange/HDR/size/fps signature. */
+    val blacklistKey: String
+        get() = if (itag > 0) {
+            "itag:$itag"
+        } else {
+            "${codec.uppercase()}|${codecs.lowercase()}|${colorRange.uppercase()}|$hdrType|${width}x${height}@$fps"
+        }
+
+    /** Display label guaranteed to match HDR status and never leak raw keys like hd1440/large/tiny. */
+    fun displayLabelWithHdr(effectiveHdr: Boolean = isHdr): String {
+        if (id == "hls_auto" || id == "dash_auto" || id == "adaptive_auto") return "Tự động"
+        return VideoStreamRepository.buildNormalizedQualityLabel(
+            width = width,
+            height = height,
+            fps = fps,
+            rawQualityLabel = qualityLabel.ifBlank { resolution },
+            isHdr = effectiveHdr
+        )
+    }
+}
 
 data class AudioStreamOption(
     val url: String,
     val bitrate: Int,
     val codec: String,
-    val mimeType: String
+    val mimeType: String,
+    val itag: Int = 0
 )
 
 data class RelatedVideoItem(
@@ -70,7 +114,8 @@ data class VideoDetails(
     val bestAudioStream: AudioStreamOption?,
     val relatedVideos: List<RelatedVideoItem>,
     val sourceClient: String? = null,
-    val isMadeForKids: Boolean = false
+    val isMadeForKids: Boolean = false,
+    val rawVideoCandidates: List<VideoQualityOption> = emptyList()
 )
 
 /**
@@ -173,10 +218,10 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         val isLive = info.streamType == StreamType.LIVE_STREAM && info.duration <= 0L && !isElapsedUpload
 
         val videoOnlyOptions = info.videoOnlyStreams.orEmpty()
-            .mapNotNull { it.toQualityOption(isVideoOnly = true) }
+            .mapNotNull { it.toQualityOption(isVideoOnly = true, sourceTag = "NEWPIPE") }
 
         val muxedFallbackOptions = info.videoStreams.orEmpty()
-            .mapNotNull { it.toQualityOption(isVideoOnly = false) }
+            .mapNotNull { it.toQualityOption(isVideoOnly = false, sourceTag = "NEWPIPE") }
 
         val hlsFallback = info.hlsUrl?.takeIf {
             it.isNotBlank() && (it.startsWith("http://", true) || it.startsWith("https://", true))
@@ -212,33 +257,20 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
 
         val manifestFallbacks = listOfNotNull(hlsFallback, dashFallback)
         val allCandidates = (videoOnlyOptions + muxedFallbackOptions)
-        val hardwareCandidates = allCandidates
-            .filter { codecPriority(it.codec) >= 0 }
-            .ifEmpty { allCandidates }
-        val android10Optimal = hardwareCandidates
-            .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
-            .ifEmpty { hardwareCandidates }
-
-        // Keep ONE best stream per resolution (1080p -> 144p)
-        // Prefer HW AV1 > HW VP9 > H.264; exclude SW-only AV1/VP9; prefer muxed at <= 360p.
-        // Fall back to adaptive HLS/DASH manifests when discrete variants are unavailable.
-        val singleStandardQualities = android10Optimal
-            .sortedWith(
-                compareByDescending<VideoQualityOption> { it.height }
-                    .thenByDescending {
-                        if (preferCompatibleH264 && !it.isVideoOnly) 2
-                        else if (it.height <= 360 && !it.isVideoOnly) 1 else 0
-                    }
-                    .thenByDescending {
-                        if (preferCompatibleH264) {
-                            if (it.codec.equals("H.264", ignoreCase = true)) 10 else codecPriority(it.codec)
-                        } else codecPriority(it.codec)
-                    }
-                    .thenByDescending { it.fps }
-                    .thenByDescending { it.bitrate }
-            )
-            .distinctBy { it.height }
-            .ifEmpty { manifestFallbacks }
+        logHighResCandidates(
+            videoId = info.id.orEmpty().ifBlank { videoId },
+            source = "NEWPIPE",
+            candidates = allCandidates
+        )
+        // Phase 2: unlock up to 2160p60 (no hard 1080p cap); default menu is 1 SDR row per tier.
+        // PlayerManager rebuilds menu dynamically with live Display HDR + HW 10-bit + settings + blacklist.
+        val singleStandardQualities = buildTierMenuOptions(
+            rawCandidates = allCandidates,
+            allowHdr = false,
+            displaySupportsHdr = false,
+            preferCompatibleH264 = preferCompatibleH264,
+            blacklistedKeys = emptySet()
+        ).ifEmpty { manifestFallbacks }
 
         val needsPostLiveDirectCheck = !isLive &&
             info.duration > 7_200L &&
@@ -316,7 +348,8 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             // Keep playback extraction independent from the optional recommendations request.
             // The manager fills/enriches this list asynchronously after prepare() is underway.
             relatedVideos = extractedRelated,
-            sourceClient = "NEWPIPE"
+            sourceClient = "NEWPIPE",
+            rawVideoCandidates = allCandidates
         )
     }
 
@@ -602,57 +635,118 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         for (index in 0 until formats.length()) {
             val format = formats.optJSONObject(index) ?: continue
             val url = format.optString("url").takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: continue
-            val mime = format.optString("mimeType")
-            if (!mime.startsWith("video/")) continue
+            val mimeRaw = format.optString("mimeType")
+            if (!mimeRaw.startsWith("video/")) continue
             val height = format.optInt("height", 0)
             if (height <= 0) continue
-            val fps = format.optInt("fps", 30)
-            val codec = formatCodec(mime.substringAfter("codecs=", "").trim('"', '\'', ' ', ';').substringBefore(',')).ifBlank { "H.264" }
-            val resolution = "${height}p"
+            val width = format.optInt("width", 0).coerceAtLeast(0)
+            val fps = format.optInt("fps", 30).coerceAtLeast(0)
+            val itag = format.optInt("itag", 0)
+            val baseMime = mimeRaw.substringBefore(';').trim()
+            val rawCodecs = mimeRaw.substringAfter("codecs=", "").trim('"', '\'', ' ', ';').substringBefore(',')
+            val codec = formatCodec(rawCodecs).ifBlank { "H.264" }
+            val colorInfoObj = format.optJSONObject("colorInfo")
+            val rawQualityLabel = format.optString("qualityLabel")
+            val hdr = detectHdrInfo(
+                rawCodecs = rawCodecs,
+                colorPrimaries = colorInfoObj?.optString("primaries").orEmpty(),
+                colorTransfer = colorInfoObj?.optString("transferCharacteristics").orEmpty(),
+                colorRange = colorInfoObj?.optString("colorRange").orEmpty()
+                    .ifBlank { format.optString("colorRange") },
+                rawQualityLabel = rawQualityLabel
+            )
+            val resolution = "${inferResolutionTier(width, height).takeIf { it > 0 } ?: height}p"
+            val normLabel = buildNormalizedQualityLabel(width, height, fps, rawQualityLabel, hdr.isHdr)
             qualityOptions += VideoQualityOption(
-                id = "${height}_${fps}_${format.optInt("itag")}",
-                label = resolution + if (fps > 30) fps.toString() else "",
+                id = "${height}_${fps}_$itag",
+                label = normLabel,
                 resolution = resolution,
                 height = height,
                 fps = fps,
                 codec = codec,
                 url = url,
                 isVideoOnly = false,
-                bitrate = format.optInt("bitrate")
+                bitrate = format.optInt("bitrate"),
+                itag = itag,
+                width = width,
+                mimeType = baseMime,
+                codecs = rawCodecs,
+                isHdr = hdr.isHdr,
+                hdrType = hdr.hdrType,
+                colorTransfer = hdr.colorTransfer,
+                colorPrimaries = hdr.colorPrimaries,
+                colorRange = hdr.colorRange,
+                qualityLabel = normLabel,
+                sourceTag = "INNERTUBE:${sourceClient ?: "unknown"}"
             )
         }
         val adaptive = streaming.optJSONArray("adaptiveFormats") ?: org.json.JSONArray()
         for (index in 0 until adaptive.length()) {
             val format = adaptive.optJSONObject(index) ?: continue
-            if (!format.optString("mimeType").startsWith("video/")) continue
+            val mimeRaw = format.optString("mimeType")
+            if (!mimeRaw.startsWith("video/")) continue
             val url = format.optString("url").takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: continue
             val height = format.optInt("height", 0)
             if (height <= 0) continue
-            val fps = format.optInt("fps", 30)
-            val codec = formatCodec(format.optString("mimeType").substringAfter("codecs=", "").trim('"', '\'', ' ', ';').substringBefore(','))
-            val resolution = "${height}p"
+            val width = format.optInt("width", 0).coerceAtLeast(0)
+            val fps = format.optInt("fps", 30).coerceAtLeast(0)
+            val itag = format.optInt("itag", 0)
+            val baseMime = mimeRaw.substringBefore(';').trim()
+            val rawCodecs = mimeRaw.substringAfter("codecs=", "").trim('"', '\'', ' ', ';').substringBefore(',')
+            val codec = formatCodec(rawCodecs)
+            val colorInfoObj = format.optJSONObject("colorInfo")
+            val rawQualityLabel = format.optString("qualityLabel")
+            val hdr = detectHdrInfo(
+                rawCodecs = rawCodecs,
+                colorPrimaries = colorInfoObj?.optString("primaries").orEmpty(),
+                colorTransfer = colorInfoObj?.optString("transferCharacteristics").orEmpty(),
+                colorRange = colorInfoObj?.optString("colorRange").orEmpty()
+                    .ifBlank { format.optString("colorRange") },
+                rawQualityLabel = rawQualityLabel
+            )
+            val resolution = "${inferResolutionTier(width, height).takeIf { it > 0 } ?: height}p"
+            val normLabel = buildNormalizedQualityLabel(width, height, fps, rawQualityLabel, hdr.isHdr)
             qualityOptions += VideoQualityOption(
-                id = "${height}_${fps}_${format.optInt("itag")}_video_only",
-                label = resolution + if (fps > 30) fps.toString() else "",
+                id = "${height}_${fps}_${itag}_video_only",
+                label = normLabel,
                 resolution = resolution,
                 height = height,
                 fps = fps,
                 codec = codec,
                 url = url,
                 isVideoOnly = true,
-                bitrate = format.optInt("bitrate")
+                bitrate = format.optInt("bitrate"),
+                itag = itag,
+                width = width,
+                mimeType = baseMime,
+                codecs = rawCodecs,
+                isHdr = hdr.isHdr,
+                hdrType = hdr.hdrType,
+                colorTransfer = hdr.colorTransfer,
+                colorPrimaries = hdr.colorPrimaries,
+                colorRange = hdr.colorRange,
+                qualityLabel = normLabel,
+                sourceTag = "INNERTUBE:${sourceClient ?: "unknown"}"
             )
         }
+        logHighResCandidates(
+            videoId = videoId,
+            source = "INNERTUBE:${sourceClient ?: "unknown"}",
+            candidates = qualityOptions
+        )
         val audioOptions = mutableListOf<AudioStreamOption>()
         for (index in 0 until adaptive.length()) {
             val format = adaptive.optJSONObject(index) ?: continue
             if (!format.optString("mimeType").startsWith("audio/")) continue
             val url = format.optString("url").takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: continue
+            val audioItag = format.optInt("itag", 0).takeIf { it > 0 }
+                ?: runCatching { android.net.Uri.parse(url).getQueryParameter("itag")?.toIntOrNull() ?: 0 }.getOrDefault(0)
             audioOptions += AudioStreamOption(
                 url = url,
                 bitrate = format.optInt("bitrate"),
                 codec = format.optString("mimeType").substringAfter("codecs=", "").trim('"', '\'', ' ', ';'),
-                mimeType = format.optString("mimeType").substringBefore(';')
+                mimeType = format.optString("mimeType").substringBefore(';'),
+                itag = audioItag
             )
         }
         val hlsUrl = streaming.optString("hlsManifestUrl").takeIf { it.startsWith("https://") || it.startsWith("http://") }
@@ -694,28 +788,14 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             audioOptions.clear()
         } else {
             if (qualityOptions.isEmpty()) return null
-            val hardwareQualities = qualityOptions
-                .filter { codecPriority(it.codec) >= 0 }
-                .ifEmpty { qualityOptions }
-            val optimalQualities = hardwareQualities
-                .filter { it.height in 144..MAX_OPTIMAL_HEIGHT }
-                .ifEmpty { hardwareQualities }
-            sortedQualities = optimalQualities
-                .sortedWith(
-                    compareByDescending<VideoQualityOption> { it.height }
-                        .thenByDescending {
-                            if (preferCompatibleH264 && !it.isVideoOnly) 2
-                            else if (it.height <= 360 && !it.isVideoOnly) 1 else 0
-                        }
-                        .thenByDescending {
-                            if (preferCompatibleH264) {
-                                if (it.codec.equals("H.264", ignoreCase = true)) 10 else codecPriority(it.codec)
-                            } else codecPriority(it.codec)
-                        }
-                        .thenByDescending { it.fps }
-                        .thenByDescending { it.bitrate }
-                )
-                .distinctBy { it.height }
+            // Phase 2: unlock up to 2160p60; preserve all SDR+HDR candidates in rawVideoCandidates.
+            sortedQualities = buildTierMenuOptions(
+                rawCandidates = qualityOptions,
+                allowHdr = false,
+                displaySupportsHdr = false,
+                preferCompatibleH264 = preferCompatibleH264,
+                blacklistedKeys = emptySet()
+            ).ifEmpty { manifestFallbacks }
         }
         val sortedAudio = audioOptions.sortedWith(
             compareByDescending<AudioStreamOption> { if (isAacAudio(it.codec, it.mimeType)) 1 else 0 }
@@ -748,11 +828,15 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             audioCandidates = sortedAudio,
             bestAudioStream = sortedAudio.firstOrNull(),
             relatedVideos = emptyList(),
-            sourceClient = sourceClient
+            sourceClient = sourceClient,
+            rawVideoCandidates = qualityOptions.toList()
         )
     }
 
-    private fun VideoStream.toQualityOption(isVideoOnly: Boolean): VideoQualityOption? {
+    private fun VideoStream.toQualityOption(
+        isVideoOnly: Boolean,
+        sourceTag: String = "NEWPIPE"
+    ): VideoQualityOption? {
         if (!isUrl) return null
         val streamUrl = content?.takeIf {
             it.isNotBlank() && (it.startsWith("http://", true) || it.startsWith("https://", true))
@@ -762,26 +846,201 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             getResolution()?.filter { it.isDigit() }?.toIntOrNull() ?: 0
         }
         if (cleanHeight <= 0) return null
-
-        val resLabel = "${cleanHeight}p"
-        val cleanCodec = formatCodec(codec)
-        val displayLabel = buildString {
-            append(resLabel)
-            if (fps > 30) {
-                append(fps)
-            }
+        val cleanWidth = width.coerceAtLeast(0).let { w ->
+            if (w > 0) w else itagItem?.width?.coerceAtLeast(0) ?: 0
         }
+        val cleanItag = itag.takeIf { it > 0 }
+            ?: itagItem?.id?.takeIf { it > 0 }
+            ?: runCatching {
+                android.net.Uri.parse(streamUrl).getQueryParameter("itag")?.toIntOrNull() ?: 0
+            }.getOrDefault(0)
+        val rawCodecs = codec.orEmpty().ifBlank { itagItem?.codec.orEmpty() }
+        val baseMime = format?.mimeType.orEmpty()
+        val rawQualityHint = quality.orEmpty()
+        val rawResolution = getResolution().orEmpty()
+        val cleanFps = fps.takeIf { it > 0 } ?: itagItem?.fps?.takeIf { it > 0 } ?: 30
+        val hdr = detectHdrInfo(
+            rawCodecs = rawCodecs,
+            colorPrimaries = "",
+            colorTransfer = "",
+            colorRange = "",
+            rawQualityLabel = "$rawQualityHint $rawResolution".trim()
+        )
+
+        val cleanCodec = formatCodec(rawCodecs)
+        // Prefer resolution string / dimensions; NEVER leak NewPipe raw enum keys (hd1440, large, medium, ...).
+        val normLabel = buildNormalizedQualityLabel(
+            width = cleanWidth,
+            height = cleanHeight,
+            fps = cleanFps,
+            rawQualityLabel = rawResolution.ifBlank { rawQualityHint },
+            isHdr = hdr.isHdr
+        )
+        val tier = inferResolutionTier(cleanWidth, cleanHeight).takeIf { it > 0 } ?: cleanHeight
+        val resLabel = "${tier}p"
         return VideoQualityOption(
-            id = "${cleanHeight}_${cleanCodec}_${if (isVideoOnly) "vo" else "mx"}",
-            label = displayLabel,
+            id = "${cleanHeight}_${cleanCodec}_${if (isVideoOnly) "vo" else "mx"}${if (cleanItag > 0) "_$cleanItag" else ""}",
+            label = normLabel,
             resolution = resLabel,
             height = cleanHeight,
-            fps = fps,
+            fps = cleanFps,
             codec = cleanCodec,
             url = streamUrl,
             isVideoOnly = isVideoOnly,
-            bitrate = bitrate
+            bitrate = bitrate,
+            itag = cleanItag,
+            width = cleanWidth,
+            mimeType = baseMime,
+            codecs = rawCodecs,
+            isHdr = hdr.isHdr,
+            hdrType = hdr.hdrType,
+            colorTransfer = hdr.colorTransfer,
+            colorPrimaries = hdr.colorPrimaries,
+            colorRange = hdr.colorRange,
+            qualityLabel = normLabel,
+            sourceTag = sourceTag
         )
+    }
+
+    private data class HdrDetection(
+        val isHdr: Boolean,
+        val hdrType: HdrType,
+        val colorTransfer: String,
+        val colorPrimaries: String,
+        val colorRange: String
+    )
+
+    /**
+     * Detects HDR from combination of RFC 6381 codecs string + colorInfo metadata + quality label.
+     * Never relies solely on hardcoded itag numbers.
+     */
+    private fun detectHdrInfo(
+        rawCodecs: String,
+        colorPrimaries: String,
+        colorTransfer: String,
+        colorRange: String,
+        rawQualityLabel: String
+    ): HdrDetection {
+        val lowerCodec = rawCodecs.trim().lowercase()
+        val upperPrimaries = colorPrimaries.trim().uppercase()
+        val upperTransfer = colorTransfer.trim().uppercase()
+        val upperRange = colorRange.trim().uppercase()
+        val upperLabel = rawQualityLabel.trim().uppercase()
+
+        var inferredPrimaries = upperPrimaries
+        var inferredTransfer = upperTransfer
+        var inferredRange = upperRange
+        var codecIndicatesHdrProfile = false
+
+        val parts = lowerCodec.split('.')
+        when {
+            lowerCodec.startsWith("vp09.") || lowerCodec.startsWith("vp9.") -> {
+                val profile = parts.getOrNull(1)
+                val bitDepth = parts.getOrNull(3)
+                val cp = parts.getOrNull(5)
+                val tc = parts.getOrNull(6)
+                val fr = parts.getOrNull(8)
+                if (profile == "02" || profile == "2" || profile == "03" || profile == "3" ||
+                    bitDepth == "10" || bitDepth == "12"
+                ) {
+                    codecIndicatesHdrProfile = true
+                }
+                if (inferredPrimaries.isBlank() && cp == "09") inferredPrimaries = "COLOR_PRIMARIES_BT2020"
+                if (inferredTransfer.isBlank()) {
+                    inferredTransfer = when (tc) {
+                        "16" -> "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"
+                        "18" -> "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
+                        "01" -> "COLOR_TRANSFER_CHARACTERISTICS_BT709"
+                        else -> ""
+                    }
+                }
+                if (inferredRange.isBlank()) {
+                    inferredRange = when (fr) {
+                        "01" -> "COLOR_VALUE_RANGE_FULL"
+                        "00" -> "COLOR_VALUE_RANGE_LIMITED"
+                        else -> ""
+                    }
+                }
+            }
+            lowerCodec.startsWith("av01.") -> {
+                val bitDepth = parts.getOrNull(3)
+                val cp = parts.getOrNull(6)
+                val tc = parts.getOrNull(7)
+                val fr = parts.getOrNull(9)
+                if (bitDepth == "10" || bitDepth == "12" ||
+                    Regex("""av01\.\d+\.\d+[mh]\.(?:10|12)""").containsMatchIn(lowerCodec)
+                ) {
+                    codecIndicatesHdrProfile = true
+                }
+                if (inferredPrimaries.isBlank() && cp == "09") inferredPrimaries = "COLOR_PRIMARIES_BT2020"
+                if (inferredTransfer.isBlank()) {
+                    inferredTransfer = when (tc) {
+                        "16" -> "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"
+                        "18" -> "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
+                        "01" -> "COLOR_TRANSFER_CHARACTERISTICS_BT709"
+                        else -> ""
+                    }
+                }
+                if (inferredRange.isBlank()) {
+                    inferredRange = when (fr) {
+                        "1", "01" -> "COLOR_VALUE_RANGE_FULL"
+                        "0", "00" -> "COLOR_VALUE_RANGE_LIMITED"
+                        else -> ""
+                    }
+                }
+            }
+            lowerCodec.startsWith("hev1.2") || lowerCodec.startsWith("hvc1.2") -> {
+                codecIndicatesHdrProfile = true
+            }
+        }
+
+        val labelHasHdrPlus = upperLabel.contains("HDR10+") || upperLabel.contains("HDR10_PLUS")
+        val labelHasHdr = upperLabel.contains("HDR")
+        val labelHasHlg = upperLabel.contains("HLG")
+        val transferIsPq = inferredTransfer.contains("SMPTEST2084") ||
+            inferredTransfer.contains("ST2084") ||
+            inferredTransfer == "PQ"
+        val transferIsHlg = inferredTransfer.contains("ARIB_STD_B67") || inferredTransfer.contains("HLG")
+        val transferIsSdr = inferredTransfer.contains("BT709") || inferredTransfer.contains("SRGB")
+        val primariesIsBt2020 = inferredPrimaries.contains("BT2020")
+
+        val hdrType = when {
+            labelHasHdrPlus && (transferIsPq || codecIndicatesHdrProfile || primariesIsBt2020) -> HdrType.HDR10_PLUS
+            transferIsHlg || (labelHasHlg && (codecIndicatesHdrProfile || primariesIsBt2020)) -> HdrType.HLG
+            transferIsPq -> HdrType.HDR10
+            transferIsSdr && !labelHasHdr -> HdrType.NONE
+            codecIndicatesHdrProfile && (primariesIsBt2020 || labelHasHdr) -> HdrType.UNKNOWN
+            codecIndicatesHdrProfile && inferredTransfer.isBlank() && lowerCodec.startsWith("vp09.02") -> HdrType.UNKNOWN
+            labelHasHdr -> HdrType.UNKNOWN
+            else -> HdrType.NONE
+        }
+        return HdrDetection(
+            isHdr = hdrType != HdrType.NONE,
+            hdrType = hdrType,
+            colorTransfer = inferredTransfer,
+            colorPrimaries = inferredPrimaries,
+            colorRange = inferredRange
+        )
+    }
+
+    private fun logHighResCandidates(
+        videoId: String,
+        source: String,
+        candidates: List<VideoQualityOption>
+    ) {
+        val highRes = candidates.filter { it.resolutionTier >= 1440 }
+        if (highRes.isEmpty()) {
+            Log.d(PHASE1_TAG, "extract videoId=$videoId source=$source total=${candidates.size} highRes(>=1440p)=NONE")
+            return
+        }
+        val summary = highRes
+            .sortedWith(compareByDescending<VideoQualityOption> { it.resolutionTier }.thenByDescending { it.isHdr }.thenByDescending { it.fps })
+            .joinToString(" | ") { c ->
+                "itag=${c.itag} ${c.width}x${c.height}@${c.fps} ${c.codec}(${c.codecs}) hdr=${c.isHdr}/${c.hdrType} " +
+                    "cp=${c.colorPrimaries.ifBlank { "-" }} tc=${c.colorTransfer.ifBlank { "-" }} " +
+                    "cr=${c.colorRange.ifBlank { "-" }} br=${c.bitrate / 1000}kbps vo=${c.isVideoOnly}"
+            }
+        Log.d(PHASE1_TAG, "extract videoId=$videoId source=$source total=${candidates.size} highRes=${highRes.size}: $summary")
     }
 
     private fun buildAudioCandidates(
@@ -814,11 +1073,17 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
 
         return sorted
             .map { stream ->
+                val audioItag = stream.itag.takeIf { it > 0 }
+                    ?: stream.itagItem?.id?.takeIf { it > 0 }
+                    ?: runCatching {
+                        android.net.Uri.parse(stream.content).getQueryParameter("itag")?.toIntOrNull() ?: 0
+                    }.getOrDefault(0)
                 AudioStreamOption(
                     url = stream.content,
                     bitrate = stream.averageBitrate,
                     codec = stream.codec.orEmpty(),
-                    mimeType = stream.format?.mimeType.orEmpty()
+                    mimeType = stream.format?.mimeType.orEmpty(),
+                    itag = audioItag
                 )
             }
             .distinctBy { it.url }
@@ -855,9 +1120,204 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
 
     companion object {
         private const val TAG = "CleanTuberPlayer"
+        private const val PHASE1_TAG = "CleanTuberPhase1"
         private const val YOUTUBE_SERVICE_ID = 0
-        private const val MAX_OPTIMAL_HEIGHT = 1080
         private const val NEWPIPE_TIMEOUT_MS = 5_500L
+
+        /**
+         * Groups discrete VOD candidates into ONE clean row per resolution tier (YouTube style).
+         * - Uses ultrawide-safe `resolutionTier` (never hardcodes short-edge 2160).
+         * - Verifies real hardware decoder size/rate support before exposing high-res/HDR options.
+         * - Prefers VP9 family when HW VP9 is available to minimize decoder reinit flashes.
+         * - Only represents a tier with HDR when allowHdr + displaySupportsHdr + HW 10-bit pass.
+         */
+        fun buildTierMenuOptions(
+            rawCandidates: List<VideoQualityOption>,
+            allowHdr: Boolean,
+            displaySupportsHdr: Boolean,
+            preferCompatibleH264: Boolean = false,
+            blacklistedKeys: Set<String> = emptySet(),
+            maxTierCap: Int = Int.MAX_VALUE
+        ): List<VideoQualityOption> {
+            val usable = rawCandidates.filter { candidate ->
+                candidate.height > 0 &&
+                    candidate.resolutionTier in 144..maxTierCap &&
+                    candidate.blacklistKey !in blacklistedKeys &&
+                    VideoCodecSupport.supportsOptionWithHardwareCheck(candidate)
+            }
+            val pool = usable.ifEmpty {
+                rawCandidates.filter { candidate ->
+                    candidate.height > 0 &&
+                        candidate.resolutionTier in 144..maxTierCap &&
+                        candidate.blacklistKey !in blacklistedKeys &&
+                        !candidate.isHdr &&
+                        VideoCodecSupport.codecPriority(candidate.mimeType, candidate.codecs.ifBlank { candidate.codec }) >= 0
+                }
+            }
+            if (pool.isEmpty()) return emptyList()
+
+            val byTier = pool.groupBy { it.resolutionTier }
+            val result = mutableListOf<VideoQualityOption>()
+            for ((tier, group) in byTier.entries.sortedByDescending { it.key }) {
+                val sdrCandidates = group.filter { !it.isHdr }
+                val hdrCandidates = if (allowHdr && displaySupportsHdr) {
+                    group.filter { it.isHdr && VideoCodecSupport.supportsOptionWithHardwareCheck(it) }
+                } else {
+                    emptyList()
+                }
+                val bestHdr = hdrCandidates.sortedWith(candidateRankComparator(preferCompatibleH264)).firstOrNull()
+                val bestSdr = sdrCandidates.sortedWith(candidateRankComparator(preferCompatibleH264)).firstOrNull()
+                val chosen = bestHdr ?: bestSdr ?: continue
+                result += chosen.copy(
+                    label = chosen.displayLabelWithHdr(effectiveHdr = chosen.isHdr),
+                    resolution = "${tier}p"
+                )
+            }
+            return result
+        }
+
+        fun candidateRankComparator(preferCompatibleH264: Boolean): Comparator<VideoQualityOption> =
+            compareByDescending<VideoQualityOption> {
+                if (preferCompatibleH264 && !it.isVideoOnly) 2
+                else if (it.resolutionTier <= 360 && !it.isVideoOnly) 1 else 0
+            }.thenByDescending { it.fps }
+                .thenByDescending {
+                    if (preferCompatibleH264) {
+                        if (it.codec.equals("H.264", ignoreCase = true)) 10
+                        else VideoCodecSupport.vodFamilyPriority(it.codec)
+                    } else {
+                        VideoCodecSupport.vodFamilyPriority(it.codec)
+                    }
+                }.thenByDescending { it.bitrate }
+
+        /** Finds best SDR candidate at [targetTier] (or nearest lower tier if [allowLower] is true). */
+        fun findSdrCounterpart(
+            rawCandidates: List<VideoQualityOption>,
+            targetTier: Int,
+            blacklistedKeys: Set<String>,
+            preferCompatibleH264: Boolean = false,
+            allowLower: Boolean = true
+        ): VideoQualityOption? {
+            val sdrPool = rawCandidates.filter { c ->
+                !c.isHdr &&
+                    c.blacklistKey !in blacklistedKeys &&
+                    VideoCodecSupport.supportsOptionWithHardwareCheck(c)
+            }
+            val exact = sdrPool.filter { it.resolutionTier == targetTier }
+                .sortedWith(candidateRankComparator(preferCompatibleH264))
+                .firstOrNull()
+            if (exact != null) return exact.copy(label = exact.displayLabelWithHdr(false), resolution = "${exact.resolutionTier}p")
+            if (!allowLower) return null
+            val lower = sdrPool.filter { it.resolutionTier < targetTier }
+                .sortedWith(compareByDescending<VideoQualityOption> { it.resolutionTier }.then(candidateRankComparator(preferCompatibleH264)))
+                .firstOrNull()
+            return lower?.copy(label = lower.displayLabelWithHdr(false), resolution = "${lower.resolutionTier}p")
+        }
+
+        /** Finds best HDR candidate at [targetTier] if device/settings allow HDR. */
+        fun findHdrCounterpart(
+            rawCandidates: List<VideoQualityOption>,
+            targetTier: Int,
+            blacklistedKeys: Set<String>,
+            preferCompatibleH264: Boolean = false
+        ): VideoQualityOption? {
+            val hdr = rawCandidates
+                .filter { c ->
+                    c.isHdr &&
+                        c.resolutionTier == targetTier &&
+                        c.blacklistKey !in blacklistedKeys &&
+                        VideoCodecSupport.supportsOptionWithHardwareCheck(c)
+                }
+                .sortedWith(candidateRankComparator(preferCompatibleH264))
+                .firstOrNull()
+            return hdr?.copy(label = hdr.displayLabelWithHdr(true), resolution = "${hdr.resolutionTier}p")
+        }
+
+        /** Finds an unblacklisted alternate codec candidate at the exact same resolution tier. */
+        fun findSameTierAlternateCodec(
+            rawCandidates: List<VideoQualityOption>,
+            current: VideoQualityOption,
+            allowHdr: Boolean,
+            displaySupportsHdr: Boolean,
+            blacklistedKeys: Set<String>
+        ): VideoQualityOption? {
+            val pool = rawCandidates.filter { c ->
+                c.resolutionTier == current.resolutionTier &&
+                    c.blacklistKey != current.blacklistKey &&
+                    c.blacklistKey !in blacklistedKeys &&
+                    !c.codec.equals(current.codec, ignoreCase = true) &&
+                    (!c.isHdr || (allowHdr && displaySupportsHdr)) &&
+                    VideoCodecSupport.supportsOptionWithHardwareCheck(c)
+            }
+            val chosen = pool
+                .sortedWith(
+                    compareBy<VideoQualityOption> { if (it.isHdr) 1 else 0 } // Prefer SDR when swapping on error
+                        .then(candidateRankComparator(preferCompatibleH264 = false))
+                )
+                .firstOrNull() ?: return null
+            return chosen.copy(label = chosen.displayLabelWithHdr(chosen.isHdr), resolution = "${chosen.resolutionTier}p")
+        }
+
+        /** Infers standard quality tier without hardcoding exact short-edge height (supports ultrawide). */
+        fun inferResolutionTier(width: Int, height: Int): Int = when {
+            width >= 3600 || height >= 2000 -> 2160
+            width >= 2400 || height >= 1400 -> 1440
+            width >= 1800 || height >= 1000 -> 1080
+            width >= 1200 || height >= 700 -> 720
+            width >= 800 || height >= 460 -> 480
+            width >= 600 || height >= 340 -> 360
+            width >= 400 || height >= 220 -> 240
+            height > 0 -> height
+            else -> 0
+        }
+
+        /** Strips trailing "HDR" suffix from a raw quality label for tier grouping. */
+        fun stripHdrSuffix(rawLabel: String): String =
+            rawLabel.trim()
+                .replace(Regex("""\s*HDR10\+?\s*$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s*HDR\s*$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+
+        private val CLEAN_QUALITY_LABEL_REGEX = Regex("""^\d{3,4}p(\d{2,3})?$""", RegexOption.IGNORE_CASE)
+
+        /** Maps YouTube/NewPipe legacy raw keys (hd2160, large, medium, small, tiny) to numeric tiers. */
+        private fun legacyRawKeyToBaseLabel(rawKey: String): String? = when (rawKey.trim().lowercase()) {
+            "highres", "hd2160" -> "2160p"
+            "hd1440" -> "1440p"
+            "hd1080" -> "1080p"
+            "hd720" -> "720p"
+            "large" -> "480p"
+            "medium" -> "360p"
+            "small" -> "240p"
+            "tiny" -> "144p"
+            else -> null
+        }
+
+        /** Normalized UI label e.g. `2160p60`, `1440p`, `720p60 HDR` (never leaks raw enum keys). */
+        fun buildNormalizedQualityLabel(
+            width: Int,
+            height: Int,
+            fps: Int,
+            rawQualityLabel: String,
+            isHdr: Boolean
+        ): String {
+            val stripped = stripHdrSuffix(rawQualityLabel)
+            val baseHeightLabel = when {
+                CLEAN_QUALITY_LABEL_REGEX.matches(stripped) -> {
+                    // Always extract just the numeric resolution part so we control the fps suffix strictly.
+                    stripped.substringBefore('p').substringBefore('P') + "p"
+                }
+                width > 0 || height > 0 -> {
+                    val tier = inferResolutionTier(width, height).takeIf { it > 0 } ?: height
+                    "${tier}p"
+                }
+                else -> legacyRawKeyToBaseLabel(stripped) ?: "Auto"
+            }
+            if (baseHeightLabel == "Auto") return baseHeightLabel
+            // Append fps suffix ONLY when fps >= 50 (e.g. 50, 60; never for 24/25/30).
+            val withFps = if (fps >= 50) "${baseHeightLabel}$fps" else baseHeightLabel
+            return if (isHdr) "$withFps HDR" else withFps
+        }
 
         fun extractVideoId(url: String): String {
             if (url.isBlank()) return ""
