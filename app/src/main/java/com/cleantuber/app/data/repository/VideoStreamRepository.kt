@@ -47,7 +47,9 @@ data class VideoQualityOption(
     val colorPrimaries: String = "",
     val colorRange: String = "",
     val qualityLabel: String = "",
-    val sourceTag: String = ""
+    val sourceTag: String = "",
+    val targetDurationSec: Int = 2,
+    val maxDvrDurationSec: Long = 0L
 ) {
     /** Canonical quality tier (handles ultrawide e.g. 3840x1600 -> 2160, 2560x1080 -> 1440). */
     val resolutionTier: Int
@@ -97,6 +99,15 @@ data class RelatedVideoItem(
     val publishedAtMillis: Long = 0L
 )
 
+data class LiveDashStreamMeta(
+    val targetDurationSec: Int,
+    val maxDvrDurationSec: Long,
+    val headSeq: Long,
+    val headTimeMs: Long,
+    val serverNowMs: Long,
+    val sourceClient: String
+)
+
 data class VideoDetails(
     val videoId: String,
     val videoUrl: String,
@@ -115,7 +126,10 @@ data class VideoDetails(
     val relatedVideos: List<RelatedVideoItem>,
     val sourceClient: String? = null,
     val isMadeForKids: Boolean = false,
-    val rawVideoCandidates: List<VideoQualityOption> = emptyList()
+    val rawVideoCandidates: List<VideoQualityOption> = emptyList(),
+    val dashManifestUrl: String? = null,
+    val hlsManifestUrl: String? = null,
+    val liveDashMeta: LiveDashStreamMeta? = null
 )
 
 /**
@@ -235,7 +249,8 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                 codec = "HLS",
                 url = url,
                 isVideoOnly = false,
-                bitrate = 0
+                bitrate = 0,
+                sourceTag = "NEWPIPE"
             )
         }
 
@@ -251,11 +266,14 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                 codec = "DASH",
                 url = url,
                 isVideoOnly = false,
-                bitrate = 0
+                bitrate = 0,
+                sourceTag = "NEWPIPE"
             )
         }
 
-        val manifestFallbacks = listOfNotNull(hlsFallback, dashFallback)
+        // Phase 4: Put DASH (.mpd) FIRST for livestreams so 1440p60 representations can be unlocked;
+        // keep HLS (.m3u8) right behind as a seamless fallback when DASH is blocked by PO Token/SABR/403.
+        val manifestFallbacks = listOfNotNull(dashFallback, hlsFallback)
         val allCandidates = (videoOnlyOptions + muxedFallbackOptions)
         logHighResCandidates(
             videoId = info.id.orEmpty().ifBlank { videoId },
@@ -272,33 +290,8 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             blacklistedKeys = emptySet()
         ).ifEmpty { manifestFallbacks }
 
-        val needsPostLiveDirectCheck = !isLive &&
-            info.duration > 7_200L &&
-            singleStandardQualities.isNotEmpty() &&
-            singleStandardQualities.all { it.id == "hls_auto" || it.id == "dash_auto" }
-
-        if ((singleStandardQualities.isEmpty() || needsPostLiveDirectCheck) && videoId.isNotBlank() && innerTubeService != null) {
-            val directFallback = try {
-                val result = innerTubeService.playerJsonWithClient(videoId, excludedClients)
-                parseDirectPlayerResponse(result.json, videoId, audioPreference, result.clientName, preferCompatibleH264)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (kids: InnerTubeService.MadeForKidsException) {
-                throw kids
-            } catch (err: Exception) {
-                Log.w(TAG, "Direct fallback for empty/post-live stream videoId=$videoId: ${err.message}")
-                null
-            }
-            if (directFallback != null && (singleStandardQualities.isEmpty() ||
-                    directFallback.qualityOptions.any { it.id != "hls_auto" && it.id != "dash_auto" })
-            ) {
-                return@withContext directFallback
-            }
-        }
-
-        val audioCandidates = buildAudioCandidates(info.audioStreams.orEmpty(), audioPreference)
-
-        val extractedRelated = info.relatedItems.orEmpty()
+        // Extract related items before live adaptive return so live streams retain channel avatar & metadata.
+        val extractedRelatedFromInfo = info.relatedItems.orEmpty()
             .filterIsInstance<StreamInfoItem>()
             .filter { !it.url.isNullOrBlank() }
             .map { item ->
@@ -330,6 +323,101 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                 )
             }
             .distinctBy { it.id.ifBlank { it.url } }
+
+        // Live streams: prefer IOS/ANDROID direct adaptiveFormats (supports 1440p60/2160p60
+        // immediately from frame 0, just like VOD) while preserving NewPipe's channel avatar & metadata.
+        if (isLive && videoId.isNotBlank() && innerTubeService != null) {
+            val liveAdaptive = extractVerifiedLiveAdaptive(
+                videoId = videoId,
+                audioPreference = audioPreference,
+                preferCompatibleH264 = preferCompatibleH264,
+                excludedClients = excludedClients,
+                fallbackHlsUrl = hlsFallback?.url,
+                fallbackDashUrl = dashFallback?.url
+            )
+            if (liveAdaptive != null) {
+                return@withContext liveAdaptive.copy(
+                    title = liveAdaptive.title.ifBlank { info.name.orEmpty() },
+                    channelName = liveAdaptive.channelName.ifBlank { info.uploaderName.orEmpty() },
+                    channelUrl = liveAdaptive.channelUrl.ifBlank { info.uploaderUrl.orEmpty() },
+                    channelAvatarUrl = liveAdaptive.channelAvatarUrl.ifBlank {
+                        info.uploaderAvatars.orEmpty().maxByOrNull { it.width }?.url.orEmpty()
+                    },
+                    thumbnailUrl = liveAdaptive.thumbnailUrl.ifBlank {
+                        info.thumbnails.orEmpty().maxByOrNull { it.width }?.url.orEmpty()
+                    },
+                    viewCount = liveAdaptive.viewCount.takeIf { it > 0L } ?: info.viewCount,
+                    description = liveAdaptive.description.ifBlank { info.description?.content.orEmpty() },
+                    relatedVideos = liveAdaptive.relatedVideos.ifEmpty { extractedRelatedFromInfo }
+                )
+            }
+        }
+
+        val needsLiveDashProbe = isLive && dashFallback == null
+        val needsPostLiveDirectCheck = !isLive &&
+            info.duration > 7_200L &&
+            singleStandardQualities.isNotEmpty() &&
+            singleStandardQualities.all { it.id == "hls_auto" || it.id == "dash_auto" }
+
+        if ((singleStandardQualities.isEmpty() || needsPostLiveDirectCheck || needsLiveDashProbe) &&
+            videoId.isNotBlank() && innerTubeService != null
+        ) {
+            val directFallback = try {
+                val result = if (needsLiveDashProbe) {
+                    innerTubeService.probeLiveDashManifest(videoId, excludedClients)
+                } else {
+                    innerTubeService.playerJsonWithClient(videoId, excludedClients)
+                }
+                parseDirectPlayerResponse(result.json, videoId, audioPreference, result.clientName, preferCompatibleH264)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (kids: InnerTubeService.MadeForKidsException) {
+                throw kids
+            } catch (err: Exception) {
+                Log.w(TAG, "Direct fallback for empty/post-live/live-dash stream videoId=$videoId: ${err.message}")
+                null
+            }
+            if (directFallback != null) {
+                val directHasDash = !directFallback.dashManifestUrl.isNullOrBlank()
+                if (needsLiveDashProbe && directHasDash) {
+                    val mergedHls = directFallback.hlsManifestUrl ?: hlsFallback?.url
+                    val rawSrc = directFallback.sourceClient?.trim().orEmpty().ifBlank { "UNKNOWN" }
+                    val dashClientTag = if (rawSrc.startsWith("IT:") || rawSrc == "NEWPIPE") rawSrc else "IT:$rawSrc"
+                    val mergedFallbacks = buildList {
+                        add(
+                            VideoQualityOption(
+                                id = "dash_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                                codec = "DASH", url = directFallback.dashManifestUrl!!, isVideoOnly = false, bitrate = 0,
+                                sourceTag = dashClientTag
+                            )
+                        )
+                        if (!mergedHls.isNullOrBlank()) {
+                            add(
+                                VideoQualityOption(
+                                    id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                                    codec = "HLS", url = mergedHls, isVideoOnly = false, bitrate = 0,
+                                    sourceTag = dashClientTag
+                                )
+                            )
+                        }
+                    }
+                    Log.d(TAG, "Phase4 live DASH probe SUCCESS videoId=$videoId sourceClient=$dashClientTag hls=${!mergedHls.isNullOrBlank()}")
+                    return@withContext directFallback.copy(
+                        qualityOptions = mergedFallbacks,
+                        hlsManifestUrl = mergedHls,
+                        sourceClient = dashClientTag
+                    )
+                }
+                if (singleStandardQualities.isEmpty() ||
+                    directFallback.qualityOptions.any { it.id != "hls_auto" && it.id != "dash_auto" }
+                ) {
+                    return@withContext directFallback
+                }
+            }
+        }
+
+        val audioCandidates = buildAudioCandidates(info.audioStreams.orEmpty(), audioPreference)
+        val extractedRelated = extractedRelatedFromInfo
         VideoDetails(
             videoId = info.id.orEmpty().ifBlank { extractVideoId(videoUrl) },
             videoUrl = info.url.orEmpty().ifBlank { videoUrl },
@@ -349,8 +437,141 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             // The manager fills/enriches this list asynchronously after prepare() is underway.
             relatedVideos = extractedRelated,
             sourceClient = "NEWPIPE",
-            rawVideoCandidates = allCandidates
+            rawVideoCandidates = allCandidates,
+            dashManifestUrl = dashFallback?.url,
+            hlsManifestUrl = hlsFallback?.url
         )
+    }
+
+    /**
+     * Extracts live `adaptiveFormats` (IOS -> ANDROID -> VISIONOS), verifies `&sq=<head-2>`
+     * on BOTH audio and top video (so 403 clients are skipped immediately before playback!),
+     * and returns full tier options (up to 1440p60 / 2160p60) ready from frame 0.
+     */
+    suspend fun extractVerifiedLiveAdaptive(
+        videoId: String,
+        audioPreference: AudioQualityPreference,
+        preferCompatibleH264: Boolean = false,
+        excludedClients: Set<String> = emptySet(),
+        fallbackHlsUrl: String? = null,
+        fallbackDashUrl: String? = null
+    ): VideoDetails? = withContext(Dispatchers.IO) {
+        if (videoId.isBlank() || innerTubeService == null) return@withContext null
+        val localExcluded = excludedClients.map { it.uppercase() }.toMutableSet()
+        for (attempt in 0 until 3) {
+            val apiResult = try {
+                innerTubeService.probeLiveAdaptiveFormats(videoId, localExcluded)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (kids: InnerTubeService.MadeForKidsException) {
+                throw kids
+            } catch (err: Exception) {
+                Log.w(TAG, "Live adaptive extraction stopped videoId=$videoId attempt=$attempt: ${err.message}")
+                return@withContext null
+            }
+            val clientTag = "IT:${apiResult.clientName}"
+            val parsed = parseDirectPlayerResponse(
+                root = apiResult.json,
+                videoId = videoId,
+                audioPreference = audioPreference,
+                sourceClient = apiResult.clientName,
+                preferCompatibleH264 = preferCompatibleH264,
+                keepLiveAdaptiveDiscrete = true
+            )
+            val bestAudio = parsed?.bestAudioStream
+            val topVideo = parsed?.qualityOptions?.firstOrNull { it.isVideoOnly }
+                ?: parsed?.rawVideoCandidates?.firstOrNull()
+            val hasVideo = parsed?.rawVideoCandidates?.isNotEmpty() == true
+            if (parsed != null && bestAudio != null && hasVideo) {
+                val headInfo = innerTubeService.probeLiveHeadInfo(
+                    url = bestAudio.url,
+                    clientName = apiResult.clientName,
+                    videoUrlToVerify = topVideo?.url
+                )
+                if (headInfo != null && headInfo.headSeq > 0L) {
+                    val sampleVideo = parsed.rawVideoCandidates.firstOrNull()
+                    val targetDur = (sampleVideo?.targetDurationSec ?: 2).coerceIn(1, 10)
+                    val maxDvr = sampleVideo?.maxDvrDurationSec ?: 0L
+                    val meta = LiveDashStreamMeta(
+                        targetDurationSec = targetDur,
+                        maxDvrDurationSec = maxDvr,
+                        headSeq = headInfo.headSeq,
+                        headTimeMs = headInfo.headTimeMs,
+                        serverNowMs = headInfo.serverNowMs,
+                        sourceClient = clientTag
+                    )
+                    val mergedHls = parsed.hlsManifestUrl ?: fallbackHlsUrl
+                    val mergedDash = parsed.dashManifestUrl ?: fallbackDashUrl
+                    Log.d(
+                        TAG,
+                        "LIVE_ADAPTIVE SUCCESS videoId=$videoId client=$clientTag " +
+                            "tiers=${parsed.qualityOptions.joinToString(",") { it.label }} " +
+                            "headSeq=${headInfo.headSeq} targetDur=${targetDur}s maxDvr=${maxDvr}s"
+                    )
+                    return@withContext parsed.copy(
+                        hlsManifestUrl = mergedHls,
+                        dashManifestUrl = mergedDash,
+                        sourceClient = clientTag,
+                        liveDashMeta = meta
+                    )
+                }
+            }
+            Log.w(TAG, "LIVE_ADAPTIVE client=$clientTag failed head probe (likely 403); trying next client")
+            localExcluded.add(clientTag.uppercase())
+            localExcluded.add(apiResult.clientName.uppercase())
+        }
+        null
+    }
+
+    /**
+     * Synchronous single-flight helper for `YouTubeOkHttpDataSource` inline HTTP 403 `ei` refresh.
+     * Returns `(clientName, itag -> freshUrl)` or null if unavailable.
+     */
+    fun refreshItagUrlsBlocking(
+        videoId: String,
+        preferredClient: String?,
+        isLive: Boolean
+    ): Pair<String, Map<Int, String>>? =
+        innerTubeService?.refreshItagUrlsBlocking(videoId, preferredClient, isLive)
+
+    /**
+     * Probes alternate InnerTube clients strictly for a live DASH (.mpd) manifest
+     * when the current DASH client failed (403/PO Token/parse error/stall).
+     */
+    suspend fun probeAlternateLiveDash(
+        videoId: String,
+        excludedClients: Set<String>
+    ): VideoQualityOption? = withContext(Dispatchers.IO) {
+        if (videoId.isBlank() || innerTubeService == null) return@withContext null
+        try {
+            val result = innerTubeService.probeLiveDashManifest(videoId, excludedClients)
+            val streaming = result.json.optJSONObject("streamingData") ?: return@withContext null
+            val dashUrl = streaming.optString("dashManifestUrl")
+                .takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                ?: return@withContext null
+            val clientTag = "IT:${result.clientName}"
+            if (clientTag.uppercase() in excludedClients.map { it.uppercase() }) {
+                return@withContext null
+            }
+            Log.d(TAG, "Alternate live DASH probe SUCCESS videoId=$videoId sourceClient=$clientTag")
+            VideoQualityOption(
+                id = "dash_auto",
+                label = "Tự động",
+                resolution = "Auto",
+                height = 720,
+                fps = 30,
+                codec = "DASH",
+                url = dashUrl,
+                isVideoOnly = false,
+                bitrate = 0,
+                sourceTag = clientTag
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            Log.w(TAG, "Alternate live DASH probe failed videoId=$videoId excluded=$excludedClients: ${err.message}")
+            null
+        }
     }
 
     suspend fun loadRelatedVideos(
@@ -621,7 +842,8 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         videoId: String,
         audioPreference: AudioQualityPreference,
         sourceClient: String? = null,
-        preferCompatibleH264: Boolean = false
+        preferCompatibleH264: Boolean = false,
+        keepLiveAdaptiveDiscrete: Boolean = false
     ): VideoDetails? {
         val videoDetails = root.optJSONObject("videoDetails") ?: return null
         if (InnerTubeService.isMadeForKidsResponse(root)) {
@@ -706,6 +928,8 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             )
             val resolution = "${inferResolutionTier(width, height).takeIf { it > 0 } ?: height}p"
             val normLabel = buildNormalizedQualityLabel(width, height, fps, rawQualityLabel, hdr.isHdr)
+            val targetDurSec = format.optInt("targetDurationSec", 2).coerceIn(1, 10)
+            val maxDvrSec = format.optLong("maxDvrDurationSec", 0L).coerceAtLeast(0L)
             qualityOptions += VideoQualityOption(
                 id = "${height}_${fps}_${itag}_video_only",
                 label = normLabel,
@@ -726,7 +950,9 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
                 colorPrimaries = hdr.colorPrimaries,
                 colorRange = hdr.colorRange,
                 qualityLabel = normLabel,
-                sourceTag = "INNERTUBE:${sourceClient ?: "unknown"}"
+                sourceTag = "INNERTUBE:${sourceClient ?: "unknown"}",
+                targetDurationSec = targetDurSec,
+                maxDvrDurationSec = maxDvrSec
             )
         }
         logHighResCandidates(
@@ -757,27 +983,33 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
         val isLive = videoDetails.optBoolean("isLive") ||
             (videoDetails.optBoolean("isLiveContent") && lengthSeconds <= 0L)
         val missingPlayableAudio = audioOptions.isEmpty() && qualityOptions.all { it.isVideoOnly }
-        val useManifestFallback = qualityOptions.isEmpty() || missingPlayableAudio || isLive
+        val useManifestFallback = qualityOptions.isEmpty() || missingPlayableAudio || (isLive && !keepLiveAdaptiveDiscrete)
         Log.d(
             TAG,
             "parseDirectPlayer videoId=$videoId client=${sourceClient ?: "unknown"} status=${playability?.optString("status")} " +
                 "isLive=$isLive length=$lengthSeconds discrete=${qualityOptions.size} audio=${audioOptions.size} " +
                 "hls=${hlsUrl != null} dash=${dashUrl != null}"
         )
+        // Phase 4: Put DASH (.mpd) FIRST for livestreams to unlock 1440p60; keep HLS (.m3u8) as fallback.
+        val manifestSourceTag = sourceClient?.takeIf { it.isNotBlank() }?.let {
+            if (it.startsWith("IT:") || it == "NEWPIPE") it else "IT:$it"
+        } ?: "IT:UNKNOWN"
         val manifestFallbacks = buildList {
-            if (hlsUrl != null) {
-                add(
-                    VideoQualityOption(
-                        id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
-                        codec = "HLS", url = hlsUrl, isVideoOnly = false, bitrate = 0
-                    )
-                )
-            }
             if (dashUrl != null) {
                 add(
                     VideoQualityOption(
                         id = "dash_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
-                        codec = "DASH", url = dashUrl, isVideoOnly = false, bitrate = 0
+                        codec = "DASH", url = dashUrl, isVideoOnly = false, bitrate = 0,
+                        sourceTag = manifestSourceTag
+                    )
+                )
+            }
+            if (hlsUrl != null) {
+                add(
+                    VideoQualityOption(
+                        id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                        codec = "HLS", url = hlsUrl, isVideoOnly = false, bitrate = 0,
+                        sourceTag = manifestSourceTag
                     )
                 )
             }
@@ -828,8 +1060,10 @@ class VideoStreamRepository(private val innerTubeService: InnerTubeService? = nu
             audioCandidates = sortedAudio,
             bestAudioStream = sortedAudio.firstOrNull(),
             relatedVideos = emptyList(),
-            sourceClient = sourceClient,
-            rawVideoCandidates = qualityOptions.toList()
+            sourceClient = manifestSourceTag,
+            rawVideoCandidates = qualityOptions.toList(),
+            dashManifestUrl = dashUrl,
+            hlsManifestUrl = hlsUrl
         )
     }
 

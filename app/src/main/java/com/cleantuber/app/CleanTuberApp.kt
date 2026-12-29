@@ -69,7 +69,7 @@ class CleanTuberApp : Application() {
             settingsManager = settingsManager,
             onWatchProgress = watchHistoryManager::recordProgress
         )
-        updateManager = GitHubUpdateManager(downloader.okHttpClient)
+        updateManager = GitHubUpdateManager(downloader.okHttpClient, this)
         apkInstaller = ApkInstaller(this, downloader.okHttpClient)
     }
 }

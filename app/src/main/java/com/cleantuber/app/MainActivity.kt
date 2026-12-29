@@ -45,6 +45,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cleantuber.app.data.auth.YouTubeLoginScreen
 import com.cleantuber.app.data.update.AppUpdateInfo
 import com.cleantuber.app.data.update.UpdateCheckResult
+import com.cleantuber.app.ui.components.CleanTuberSplashOverlay
 import com.cleantuber.app.ui.components.CleanTuberTopBar
 import com.cleantuber.app.ui.components.FloatingGlassBottomBar
 import com.cleantuber.app.ui.components.GlassNavTabItem
@@ -146,12 +147,21 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val appSettings by app.settingsManager.settings.collectAsState()
+            var showSplash by rememberSaveable { mutableStateOf(true) }
             CleanTuberTheme(themeMode = appSettings.themeMode) {
-                CleanTuberRoot(
-                    app = app,
-                    isInPipMode = isInPipModeState,
-                    onEnterPip = { enterPipIfPlaying() }
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    CleanTuberRoot(
+                        app = app,
+                        isInPipMode = isInPipModeState,
+                        isSplashVisible = showSplash && !isInPipModeState,
+                        onEnterPip = { enterPipIfPlaying() }
+                    )
+                    if (showSplash && !isInPipModeState) {
+                        CleanTuberSplashOverlay(
+                            onFinished = { showSplash = false }
+                        )
+                    }
+                }
             }
         }
     }
@@ -162,6 +172,7 @@ class MainActivity : ComponentActivity() {
 private fun CleanTuberRoot(
     app: CleanTuberApp,
     isInPipMode: Boolean,
+    isSplashVisible: Boolean,
     onEnterPip: () -> Unit
 ) {
     val feedViewModel: FeedViewModel = viewModel(
@@ -213,6 +224,11 @@ private fun CleanTuberRoot(
             expanded = isPlayerExpanded,
             inPip = isInPipMode
         )
+        // Lock portrait orientation on Home / Subscriptions / Library / Splash;
+        // only allow normal rotation while watching in the expanded player.
+        if (!isPlayerExpanded && !isInPipMode) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
     }
 
     // Reset window colorMode back to SDR default (API 26+ guarded) whenever not actively
@@ -242,12 +258,37 @@ private fun CleanTuberRoot(
     }
     val downloadState by app.apkInstaller.downloadState.collectAsState()
     var pendingUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var dismissedUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
-    LaunchedEffect(Unit) {
-        app.updateManager.checkForUpdateSilently()?.let { info ->
-            pendingUpdateInfo = info
+    // Non-blocking startup update scan: runs cleanly on Dispatchers.IO AFTER the splash animation
+    // settles so app launch and initial Home feed stay 100% smooth and responsive.
+    LaunchedEffect(isSplashVisible) {
+        if (isSplashVisible) return@LaunchedEffect
+        kotlinx.coroutines.delay(700L)
+        app.updateManager.checkForUpdateSilently(force = true)?.let { info ->
+            if (dismissedUpdateVersion != info.versionName) {
+                pendingUpdateInfo = info
+            }
         }
+    }
+
+    // Re-check smoothly when returning from background after >= 30 minutes.
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, isSplashVisible) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && !isSplashVisible) {
+                scope.launch {
+                    app.updateManager.checkForUpdateSilently(force = false)?.let { info ->
+                        if (dismissedUpdateVersion != info.versionName && pendingUpdateInfo == null) {
+                            pendingUpdateInfo = info
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(isLoggedIn) {
@@ -593,21 +634,26 @@ private fun CleanTuberRoot(
             )
         }
 
-        pendingUpdateInfo?.let { info ->
-            UpdateGlassDialog(
-                updateInfo = info,
-                downloadState = downloadState,
-                hazeState = hazeState,
-                onUpdateNow = {
-                    if (app.apkInstaller.openReleasePage(context, info.releasePageUrl)) {
+        // Only show update prompt when browsing (never interrupt splash, PiP, or fullscreen video playback).
+        val canShowUpdateDialog = !isSplashVisible && !isInPipMode && !isPlayerExpanded
+        if (canShowUpdateDialog) {
+            pendingUpdateInfo?.let { info ->
+                UpdateGlassDialog(
+                    updateInfo = info,
+                    downloadState = downloadState,
+                    hazeState = hazeState,
+                    onUpdateNow = {
+                        if (app.apkInstaller.openReleasePage(context, info.releasePageUrl)) {
+                            pendingUpdateInfo = null
+                        }
+                    },
+                    onDismiss = {
+                        dismissedUpdateVersion = info.versionName
                         pendingUpdateInfo = null
+                        app.apkInstaller.resetState()
                     }
-                },
-                onDismiss = {
-                    pendingUpdateInfo = null
-                    app.apkInstaller.resetState()
-                }
-            )
+                )
+            }
         }
 
         pendingUnsubscribe?.let { pending ->

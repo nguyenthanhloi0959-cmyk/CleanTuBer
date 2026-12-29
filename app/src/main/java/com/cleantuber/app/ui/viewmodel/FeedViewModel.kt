@@ -83,6 +83,14 @@ class FeedViewModel(
             }
         }
         viewModelScope.launch {
+            settingsManager.subscribedChannelIds.collectLatest {
+                _homeState.update { state ->
+                    if (state.items.isEmpty()) state
+                    else state.copy(items = rankRecommendations(state.items))
+                }
+            }
+        }
+        viewModelScope.launch {
             authManager.isLoggedIn.collectLatest { loggedIn ->
                 refreshHome()
                 if (loggedIn) {
@@ -376,6 +384,7 @@ class FeedViewModel(
 
     private fun rankRecommendations(items: List<FeedVideoItem>): List<FeedVideoItem> {
         if (items.isEmpty()) return items
+        val now = System.currentTimeMillis()
         val history = watchHistoryManager.history.value
         val completedIds = history.filter { it.isCompleted }.mapTo(hashSetOf()) { it.id }
         val watchCounts = history.asSequence()
@@ -383,41 +392,110 @@ class FeedViewModel(
             .filter(String::isNotBlank)
             .groupingBy { it }
             .eachCount()
-        val subscribed = settingsManager.subscribedChannelIds.value
+        val watchCountsByName = history.asSequence()
+            .map { it.channelName.trim().lowercase() }
+            .filter(String::isNotBlank)
+            .groupingBy { it }
+            .eachCount()
+        val subscribedIds = settingsManager.subscribedChannelIds.value
+        val subscribedNamesLower = settingsManager.subscribedChannels.value
+            .mapNotNull { it.title.trim().lowercase().takeIf(String::isNotBlank) }
+            .toSet()
+
         val filtered = items.asSequence()
             .filterNot { it.isShort || it.url.contains("/shorts/", ignoreCase = true) }
             .filterNot { it.isCompleted || it.id in completedIds }
             .distinctBy { it.id }
             .toList()
+        if (filtered.isEmpty()) return emptyList()
+
+        val originalIndexById = filtered.withIndex().associate { (index, item) -> item.id to index }
+
+        fun isSubscribed(video: FeedVideoItem): Boolean {
+            if (video.channelBrowseId.isNotBlank() && video.channelBrowseId in subscribedIds) return true
+            val normalizedName = video.channelName.trim().lowercase()
+            return normalizedName.isNotBlank() && normalizedName in subscribedNamesLower
+        }
+
         fun channelKey(video: FeedVideoItem): String = video.channelBrowseId.trim()
             .takeIf(String::isNotBlank)
             ?: video.channelName.trim().lowercase().takeIf(String::isNotBlank)
             ?: "video:${video.id}"
 
-        fun channelScore(video: FeedVideoItem): Int =
-            (if (video.channelBrowseId in subscribed) 100 else 0) +
-                (watchCounts[video.channelBrowseId] ?: 0) * 12 +
-                (if (video.isLive) 2 else 0)
+        fun ageSeconds(video: FeedVideoItem): Long {
+            if (video.isLive) return 0L
+            if (video.publishedAtMillis > 0L) {
+                return ((now - video.publishedAtMillis) / 1_000L).coerceAtLeast(0L)
+            }
+            return YouTubeFeedRepository.recencyAgeSeconds(video.publishedTimeText, isLive = false)
+        }
 
-        // Preserve each channel's internal recommendation order, but take one item from each
-        // channel per pass. This keeps personalized/subscribed channels relevant without letting
-        // a single high-scoring channel occupy a long uninterrupted block.
-        val grouped = linkedMapOf<String, MutableList<FeedVideoItem>>()
-        filtered.forEach { video -> grouped.getOrPut(channelKey(video)) { mutableListOf() }.add(video) }
-        val channelOrder = grouped.keys.sortedWith(
-            compareByDescending<String> { key -> grouped[key]?.maxOfOrNull(::channelScore) ?: 0 }
-                .thenBy { key -> filtered.indexOfFirst { channelKey(it) == key } }
-        )
-        val queues = channelOrder.associateWithTo(linkedMapOf()) { key -> ArrayDeque(grouped.getValue(key)) }
-        val diversified = ArrayList<FeedVideoItem>(filtered.size)
-        while (queues.isNotEmpty()) {
-            val iterator = queues.entries.iterator()
-            while (iterator.hasNext()) {
-                val queue = iterator.next().value
-                diversified += queue.removeFirst()
-                if (queue.isEmpty()) iterator.remove()
+        fun recencyScore(video: FeedVideoItem): Int {
+            if (video.isLive) return 0
+            val age = ageSeconds(video)
+            if (age == Long.MAX_VALUE) return 0
+            val hours = age / 3_600L
+            return when {
+                hours < 3L -> 90
+                hours < 12L -> 75
+                hours < 24L -> 60
+                hours < 48L -> 42   // ~1 ngày trước
+                hours < 72L -> 24   // ~2 ngày trước
+                hours < 96L -> 8    // ~3 ngày trước
+                hours < 168L -> -18 // 4–7 ngày trước
+                hours < 720L -> -40 // 7–30 ngày trước
+                else -> -65         // > 30 ngày trước
             }
         }
-        return diversified
+
+        fun channelWatchAffinity(video: FeedVideoItem): Int {
+            val byId = watchCounts[video.channelBrowseId] ?: 0
+            val byName = if (byId == 0) watchCountsByName[video.channelName.trim().lowercase()] ?: 0 else 0
+            return minOf((byId + byName) * 8, 40)
+        }
+
+        fun videoScore(video: FeedVideoItem): Int =
+            (if (isSubscribed(video)) 70 else 0) +
+                channelWatchAffinity(video) +
+                recencyScore(video) +
+                (if (video.isLive) 30 else 0) +
+                (if (video.isPremiere) 5 else 0)
+
+        fun diversifyByScore(pool: List<FeedVideoItem>): List<FeedVideoItem> {
+            if (pool.size <= 1) return pool
+            val queues = linkedMapOf<String, ArrayDeque<FeedVideoItem>>()
+            pool.groupBy(::channelKey).forEach { (key, list) ->
+                val sortedList = list.sortedWith(
+                    compareByDescending<FeedVideoItem> { it.isLive }
+                        .thenByDescending(::videoScore)
+                        .thenBy { ageSeconds(it) }
+                        .thenBy { originalIndexById[it.id] ?: Int.MAX_VALUE }
+                )
+                queues[key] = ArrayDeque(sortedList)
+            }
+            val result = ArrayList<FeedVideoItem>(pool.size)
+            var lastChannelKey: String? = null
+            while (queues.isNotEmpty()) {
+                val eligibleEntries = queues.entries.filter { it.key != lastChannelKey }
+                    .ifEmpty { queues.entries.toList() }
+                val bestEntry = eligibleEntries.maxWith(
+                    compareBy<Map.Entry<String, ArrayDeque<FeedVideoItem>>> { videoScore(it.value.first()) }
+                        .thenByDescending { ageSeconds(it.value.first()) }
+                        .thenByDescending { originalIndexById[it.value.first().id] ?: Int.MAX_VALUE }
+                )
+                val chosenKey = bestEntry.key
+                val queue = bestEntry.value
+                result += queue.removeFirst()
+                lastChannelKey = chosenKey
+                if (queue.isEmpty()) queues.remove(chosenKey)
+            }
+            return result
+        }
+
+        // Tier 0: Active live streams from subscribed channels always appear at the very top.
+        val subscribedLive = filtered.filter { it.isLive && isSubscribed(it) }
+        val remaining = filtered.filterNot { it.isLive && isSubscribed(it) }
+
+        return diversifyByScore(subscribedLive) + diversifyByScore(remaining)
     }
 }

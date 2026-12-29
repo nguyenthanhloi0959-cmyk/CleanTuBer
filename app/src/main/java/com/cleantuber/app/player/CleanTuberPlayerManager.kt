@@ -28,15 +28,21 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.dash.DefaultDashChunkSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -51,6 +57,7 @@ import com.cleantuber.app.data.network.InnerTubeService
 import com.cleantuber.app.data.network.YouTubeOkHttpDataSource
 import com.cleantuber.app.data.repository.AudioStreamOption
 import com.cleantuber.app.data.repository.HdrType
+import com.cleantuber.app.data.repository.LiveDashStreamMeta
 import com.cleantuber.app.data.repository.VideoDetails
 import com.cleantuber.app.data.repository.FeedVideoItem
 import com.cleantuber.app.data.repository.VideoQualityOption
@@ -74,13 +81,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.IOException
+import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 data class PlaybackProgress(
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val bufferedPositionMs: Long = 0L
+    val bufferedPositionMs: Long = 0L,
+    val isLive: Boolean = false,
+    val liveOffsetMs: Long = 0L,
+    val isAtLiveEdge: Boolean = true
 )
 
 /**
@@ -180,10 +192,19 @@ class CleanTuberPlayerManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var exoPlayer: ExoPlayer? = null
-    private val trackSelector = DefaultTrackSelector(appContext)
+    // Phase 4: Tune AdaptiveTrackSelection so live Auto resists aggressive blur drops on brief network dips.
+    // maxDurationForQualityDecreaseMs = 12_000 (lower than default 25_000) keeps live buffers (<25s) from dropping eagerly.
+    private val liveAdaptiveTrackSelectionFactory = AdaptiveTrackSelection.Factory(
+        /* minDurationForQualityIncreaseMs = */ 6_000,
+        /* maxDurationForQualityDecreaseMs = */ 12_000,
+        /* minDurationToRetainAfterDiscardMs = */ 25_000,
+        /* bandwidthFraction = */ 0.85f
+    )
+    private val trackSelector = DefaultTrackSelector(appContext, liveAdaptiveTrackSelectionFactory)
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var loadJob: Job? = null
     private var bufferingWatchdogJob: Job? = null
+    private var liveSpinnerDebounceJob: Job? = null
     private var extractionWatchdogJob: Job? = null
     private var relatedLoadJob: Job? = null
     private var progressLoopJob: Job? = null
@@ -192,13 +213,19 @@ class CleanTuberPlayerManager(
     private val failedQualityIds = mutableSetOf<String>()
     private val failedQualityKeys = mutableSetOf<String>()
     private val failedClients = mutableSetOf<String>()
+    private val failedLiveDashClients = mutableSetOf<String>()
+    private val failedLiveAdaptiveClients = mutableSetOf<String>()
     private val rebufferTimestampsMs = ArrayDeque<Long>()
     private var reextractJob: Job? = null
+    private var liveDashRetryJob: Job? = null
     private var fallbackRetryJob: Job? = null
     private var fallbackNoticeJob: Job? = null
     private var lastLoadedVideoId: String? = null
     private var audioCandidateIndex = 0
     private var extractionClientRetryCount = 0
+    private var liveDashClientRetryCount = 0
+    private var liveAdaptiveFailoverCount = 0
+    private var liveBehindWindowRetryCount = 0
     private var sameVideo403ReextractDone = false
     private var sessionExtractionRetryCount = 0
     private var rateLimit429RetryCount = 0
@@ -208,6 +235,10 @@ class CleanTuberPlayerManager(
     private var currentManifestType = "discrete"
     private var currentDecoderName = "unknown"
     private var isAdaptivePlayback = false
+    private var liveDashFallbackDone = false
+    private var isManualLiveTrackLocked = false
+    private var lockedLiveTrackTier = 0
+    private var lockedLiveTrackLabel = ""
     private var isAppInForeground = true
     private var isPlayerExpanded = false
     private var isInPipMode = false
@@ -222,6 +253,18 @@ class CleanTuberPlayerManager(
     private var playbackRequestId = 0L
     private var lastLocalCheckpointAtMs = 0L
     private var lastReadyAtMs = 0L
+    private var liveBufferingStartedAtMs = 0L
+    private var liveLastObservedPosMs = -1L
+    private var livePosFrozenSinceMs = 0L
+    private var liveSmoothReadySinceMs = 0L
+    private val inlineRefreshLock = Any()
+    private val freshUrlsByItag = ConcurrentHashMap<Int, String>()
+    private val replacedEis = mutableSetOf<String>()
+    @Volatile private var inlineRefreshVideoId: String? = null
+    @Volatile private var inlineRefreshActiveClient: String? = null
+    @Volatile private var inlineRefreshHasReplacements = false
+    private var lastInlineRefreshAtMs = 0L
+    private var consecutiveInlineRefreshFailures = 0
     private val bytesTransferredCounter = AtomicLong(0L)
     private var debugStatsJob: Job? = null
     private var debugDroppedFramesTotal = 0L
@@ -357,12 +400,33 @@ class CleanTuberPlayerManager(
             val httpError = generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()
-            if (httpError != null && (httpError.responseCode == 403 || httpError.responseCode == 429)) {
+            if (httpError != null) {
+                val code = httpError.responseCode
+                if (code == 403 || code == 429) {
+                    Log.w(
+                        TAG,
+                        "LoadErrorPolicy fast-fail HTTP $code (no ExoPlayer retry loop)"
+                    )
+                    if (currentManifestType == "LIVE-DASH") {
+                        Log.w(LIVE_RELOAD_TAG, "POLICY_FAST_FAIL http=$code errorCount=${loadErrorInfo.errorCount}")
+                    }
+                    return C.TIME_UNSET
+                }
+                // Transient 404/5xx on a live edge segment (`&sq=` slightly ahead or brief CDN blip):
+                // retry shortly instead of tearing down and reloading the whole LIVE-DASH player.
+                if (currentManifestType == "LIVE-DASH" && (code == 404 || code in 500..599) &&
+                    loadErrorInfo.errorCount <= 4
+                ) {
+                    val delayMs = 600L * loadErrorInfo.errorCount
+                    Log.w(LIVE_RELOAD_TAG, "POLICY_RETRY_LIVE http=$code errorCount=${loadErrorInfo.errorCount} delayMs=$delayMs")
+                    return delayMs
+                }
+            }
+            if (currentManifestType == "LIVE-DASH") {
                 Log.w(
-                    TAG,
-                    "LoadErrorPolicy fast-fail HTTP ${httpError.responseCode} (no ExoPlayer retry loop)"
+                    LIVE_RELOAD_TAG,
+                    "POLICY_DEFAULT_RETRY err=${loadErrorInfo.exception.javaClass.simpleName}:${loadErrorInfo.exception.message} errorCount=${loadErrorInfo.errorCount}"
                 )
-                return C.TIME_UNSET
             }
             return super.getRetryDelayMsFor(loadErrorInfo)
         }
@@ -504,7 +568,7 @@ class CleanTuberPlayerManager(
         details: VideoDetails,
         allowHdr: Boolean
     ): List<VideoQualityOption> {
-        if (details.isLive || details.rawVideoCandidates.isEmpty()) return details.qualityOptions
+        if ((details.isLive && details.liveDashMeta == null) || details.rawVideoCandidates.isEmpty()) return details.qualityOptions
         val built = VideoStreamRepository.buildTierMenuOptions(
             rawCandidates = details.rawVideoCandidates,
             allowHdr = allowHdr,
@@ -620,14 +684,22 @@ class CleanTuberPlayerManager(
         val preferredMimeTypes = VideoCodecSupport.preferredVideoMimeTypes().toTypedArray()
         trackSelector.parameters = trackSelector.parameters.buildUpon()
             .setPreferredVideoMimeTypes(*preferredMimeTypes)
+            // Phase 3/4 viewport rule: clear viewport constraints so 1080p FHD+ phones can still
+            // select real 1440p60/2160p60 representations (never confuse with clearVideoSizeConstraints).
+            .clearViewportSizeConstraints()
+            .clearVideoSizeConstraints()
             .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
             .setAllowVideoMixedMimeTypeAdaptiveness(true)
             .setAllowVideoNonSeamlessAdaptiveness(true)
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isVideoDisabledForPlayback)
             .build()
+        val initParams = trackSelector.parameters
         Log.d(
             QUALITY_TAG,
-            "TrackSelector init hwAv1=${VideoCodecSupport.supportsHardwareAv1} hwVp9=${VideoCodecSupport.supportsHardwareVp9} preferred=${preferredMimeTypes.joinToString()}"
+            "TrackSelector init hwAv1=${VideoCodecSupport.supportsHardwareAv1} hwVp9=${VideoCodecSupport.supportsHardwareVp9} " +
+                "viewport=${initParams.viewportWidth}x${initParams.viewportHeight} " +
+                "maxVideo=${initParams.maxVideoWidth}x${initParams.maxVideoHeight} " +
+                "preferred=${preferredMimeTypes.joinToString()}"
         )
 
         val hardwareOnlyAv1Vp9Selector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
@@ -648,25 +720,31 @@ class CleanTuberPlayerManager(
         val renderersFactory = DefaultRenderersFactory(appContext)
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(hardwareOnlyAv1Vp9Selector)
+            .forceEnableMediaCodecAsynchronousQueueing()
+            .setAllowedVideoJoiningTimeMs(5_000L)
 
         val bandwidthMeter = DefaultBandwidthMeter.Builder(appContext)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 12_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_ETHERNET, 15_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 8_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 8_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 5_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 20_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_ETHERNET, 24_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 14_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 14_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 6_000_000L)
             .setResetOnNetworkTypeChange(true)
             .build()
 
+        val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val isLowRam = activityManager?.isLowRamDevice == true
+        val targetBufferBytes = if (isLowRam) 64 * 1024 * 1024 else 96 * 1024 * 1024
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                12_000, // Keep enough reserve for network variation without hoarding long-video data.
-                45_000, // Cap buffered media time independently of the source duration.
-                1_200,  // Start promptly once a playable buffer is ready.
-                2_500   // Recover quickly after a rebuffer.
+                20_000, // Keep 20s reserve so 4K/4K60 bitrate spikes never starve video while audio plays ahead.
+                60_000, // Cap buffered media time independently of the source duration.
+                1_500,  // Start promptly once a playable buffer is ready.
+                3_000   // Recover smoothly after a rebuffer without rapid micro-stalls.
             )
-            .setTargetBufferBytes(40 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
+            .setTargetBufferBytes(targetBufferBytes)
+            // Prioritize buffer duration over byte cap so heavy 4K scenes keep video+audio in sync.
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         return ExoPlayer.Builder(appContext, renderersFactory)
@@ -743,15 +821,19 @@ class CleanTuberPlayerManager(
 
         loadJob?.cancel()
         reextractJob?.cancel()
+        liveDashRetryJob?.cancel()
         fallbackRetryJob?.cancel()
         bufferingWatchdogJob?.cancel()
+        liveSpinnerDebounceJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
         debugStatsJob?.cancel()
         stopProgressLoop()
         reextractJob = null
+        liveDashRetryJob = null
         fallbackRetryJob = null
         bufferingWatchdogJob = null
+        liveSpinnerDebounceJob = null
         extractionWatchdogJob = null
         relatedLoadJob = null
         debugStatsJob = null
@@ -761,8 +843,17 @@ class CleanTuberPlayerManager(
         failedQualityIds.clear()
         failedQualityKeys.clear()
         failedClients.clear()
+        failedLiveDashClients.clear()
+        failedLiveAdaptiveClients.clear()
         adaptiveTrackOverrides.clear()
         isAdaptivePlayback = false
+        liveDashFallbackDone = false
+        liveDashClientRetryCount = 0
+        liveAdaptiveFailoverCount = 0
+        liveBehindWindowRetryCount = 0
+        isManualLiveTrackLocked = false
+        lockedLiveTrackTier = 0
+        lockedLiveTrackLabel = ""
         pendingRestoreHdrTier = null
         sameVideo403ReextractDone = false
         rateLimit429RetryCount = 0
@@ -773,6 +864,7 @@ class CleanTuberPlayerManager(
         resetStabilityCountersAndStartCooldown("playVideo")
         trackSelector.parameters = trackSelector.parameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .clearViewportSizeConstraints()
             .clearVideoSizeConstraints()
             .setForceHighestSupportedBitrate(false)
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isVideoDisabledForPlayback)
@@ -785,6 +877,11 @@ class CleanTuberPlayerManager(
         currentDecoderName = "unknown"
         bufferingFallbackAttempts = 0
         lastReadyAtMs = 0L
+        liveBufferingStartedAtMs = 0L
+        liveLastObservedPosMs = -1L
+        livePosFrozenSinceMs = 0L
+        liveSmoothReadySinceMs = 0L
+        resetInlineRefreshState(nextVideoId)
         bytesTransferredCounter.set(0L)
         val effectivePreferAlternate = if (BuildConfig.DEBUG && _debugStats.value.preferDirectInnerTube) {
             true
@@ -928,7 +1025,7 @@ class CleanTuberPlayerManager(
                 }
                 return@onSuccess
             }
-            val menuOptions = if (!details.isLive && details.rawVideoCandidates.isNotEmpty()) {
+            val menuOptions = if ((!details.isLive || details.liveDashMeta != null) && details.rawVideoCandidates.isNotEmpty()) {
                 val allowHdr = currentSettings.enableHdr && !isInPipMode && displaySupportsHdr
                 buildCurrentMenuOptions(details, allowHdr = allowHdr)
             } else {
@@ -1094,22 +1191,43 @@ class CleanTuberPlayerManager(
         if (selectedStream.isAdaptiveTrack || (isAdaptivePlayback && selectedStream.id == ADAPTIVE_AUTO_ID)) {
             runCatching {
                 val parameters = trackSelector.parameters.buildUpon()
+                    .clearViewportSizeConstraints()
+                    .clearVideoSizeConstraints()
                 if (selectedStream.id == ADAPTIVE_AUTO_ID) {
+                    isManualLiveTrackLocked = false
+                    lockedLiveTrackTier = 0
+                    lockedLiveTrackLabel = ""
                     parameters
                         .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                        .clearVideoSizeConstraints()
                         .setForceHighestSupportedBitrate(false)
+                    Log.d(QUALITY_TAG, "LIVE AUTO unlocked (adaptive ABR, manifest=$currentManifestType)")
                 } else {
                     val override = adaptiveTrackOverrides[selectedStream.id]
                         ?: error("Track video không còn khả dụng.")
+                    // Phase 4: Lock strictly by TrackSelectionOverride (no min/maxVideoSize conflict)
+                    // so AdaptiveTrackSelection cannot silently drop from 1440p60 to 1080p/720p.
+                    isManualLiveTrackLocked = true
+                    lockedLiveTrackTier = selectedStream.resolutionTier
+                    lockedLiveTrackLabel = selectedStream.label
                     parameters
                         .setOverrideForType(override)
-                        .setMinVideoSize(0, selectedStream.height.coerceAtLeast(1))
-                        .setMaxVideoSize(Int.MAX_VALUE, selectedStream.height.coerceAtLeast(1))
                         .setForceHighestSupportedBitrate(true)
+                    Log.d(
+                        QUALITY_TAG,
+                        "LIVE MANUAL LOCK label=${selectedStream.label} size=${selectedStream.width}x${selectedStream.height}@${selectedStream.fps} " +
+                            "codec=${selectedStream.codec} br=${selectedStream.bitrate / 1000}kbps manifest=$currentManifestType"
+                    )
                 }
                 trackSelector.parameters = parameters.build()
-                _uiState.update { it.copy(selectedQuality = selectedStream, errorMessage = null) }
+                resetStabilityCountersAndStartCooldown("live_track_switch")
+                _uiState.update {
+                    it.copy(
+                        selectedQuality = selectedStream,
+                        errorMessage = null,
+                        activeFormatIsHdr = selectedStream.isHdr,
+                        activeQualityLabel = if (selectedStream.id == ADAPTIVE_AUTO_ID) it.activeQualityLabel else null
+                    )
+                }
             }.onFailure { error ->
                 _uiState.update { it.copy(errorMessage = "Không thể đổi chất lượng: ${error.message}") }
             }
@@ -1134,11 +1252,12 @@ class CleanTuberPlayerManager(
         val details = _uiState.value.currentVideo ?: return
         runCatching {
             val player = getOrCreatePlayer()
-            val currentPos = player.currentPosition.coerceAtLeast(0L)
+            val currentPos = if (details.isLive) C.TIME_UNSET else player.currentPosition.coerceAtLeast(0L)
             val wasPlaying = player.playWhenReady || _uiState.value.isPlaying
 
             trackSelector.parameters = trackSelector.parameters.buildUpon()
                 .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .clearViewportSizeConstraints()
                 .clearVideoSizeConstraints()
                 .setForceHighestSupportedBitrate(false)
                 .build()
@@ -1192,6 +1311,23 @@ class CleanTuberPlayerManager(
         }
     }
 
+    fun seekToLiveEdge() {
+        val player = getOrCreatePlayer()
+        player.seekToDefaultPosition()
+        val details = _uiState.value.currentVideo
+        val duration = resolveEffectiveDurationMs(player, details)
+        val livePos = duration.takeIf { it > 0L } ?: player.currentPosition.coerceAtLeast(0L)
+        _progressState.update {
+            it.copy(
+                currentPositionMs = livePos,
+                durationMs = duration,
+                liveOffsetMs = 0L,
+                isAtLiveEdge = true
+            )
+        }
+        Log.d(QUALITY_TAG, "LIVE seekToDefaultPosition() -> live edge (dvrMs=$duration)")
+    }
+
     fun seekTo(positionMs: Long) {
         val target = positionMs.coerceAtLeast(0L)
         isUserSeeking = true
@@ -1227,31 +1363,46 @@ class CleanTuberPlayerManager(
         playbackRequestId++
         loadJob?.cancel()
         reextractJob?.cancel()
+        liveDashRetryJob?.cancel()
         fallbackRetryJob?.cancel()
         fallbackNoticeJob?.cancel()
         bufferingWatchdogJob?.cancel()
+        liveSpinnerDebounceJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
         debugStatsJob?.cancel()
         stopProgressLoop()
         reextractJob = null
+        liveDashRetryJob = null
         fallbackRetryJob = null
         fallbackNoticeJob = null
         bufferingWatchdogJob = null
+        liveSpinnerDebounceJob = null
         extractionWatchdogJob = null
         relatedLoadJob = null
         debugStatsJob = null
         failedQualityIds.clear()
         failedQualityKeys.clear()
         failedClients.clear()
+        failedLiveDashClients.clear()
+        failedLiveAdaptiveClients.clear()
         rebufferTimestampsMs.clear()
         adaptiveTrackOverrides.clear()
         isAdaptivePlayback = false
+        liveDashFallbackDone = false
+        liveDashClientRetryCount = 0
+        liveAdaptiveFailoverCount = 0
+        liveBehindWindowRetryCount = 0
+        isManualLiveTrackLocked = false
+        lockedLiveTrackTier = 0
+        lockedLiveTrackLabel = ""
         pendingRestoreHdrTier = null
         lastLoadedVideoId = null
+        resetInlineRefreshState(null)
         videoHistoryStack.clear()
         trackSelector.parameters = trackSelector.parameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .clearViewportSizeConstraints()
             .clearVideoSizeConstraints()
             .setForceHighestSupportedBitrate(false)
             .build()
@@ -1279,17 +1430,21 @@ class CleanTuberPlayerManager(
         playbackRequestId++
         loadJob?.cancel()
         reextractJob?.cancel()
+        liveDashRetryJob?.cancel()
         fallbackRetryJob?.cancel()
         fallbackNoticeJob?.cancel()
         bufferingWatchdogJob?.cancel()
+        liveSpinnerDebounceJob?.cancel()
         extractionWatchdogJob?.cancel()
         relatedLoadJob?.cancel()
         debugStatsJob?.cancel()
         stopProgressLoop()
         reextractJob = null
+        liveDashRetryJob = null
         fallbackRetryJob = null
         fallbackNoticeJob = null
         bufferingWatchdogJob = null
+        liveSpinnerDebounceJob = null
         extractionWatchdogJob = null
         relatedLoadJob = null
         debugStatsJob = null
@@ -1321,7 +1476,10 @@ class CleanTuberPlayerManager(
         )
 
         player.setMediaSource(mediaSource)
-        if (positionMs > 0L) {
+        if (positionMs == C.TIME_UNSET) {
+            // Stay at live edge on livestreams / DASH->HLS fallback (avoid BehindLiveWindowException or jump to 0).
+            player.seekToDefaultPosition()
+        } else if (positionMs > 0L) {
             player.seekTo(positionMs)
         }
         player.setPlaybackSpeed(_uiState.value.playbackSpeed)
@@ -1334,16 +1492,82 @@ class CleanTuberPlayerManager(
         quality: VideoQualityOption,
         audio: AudioStreamOption?
     ): MediaSource {
-        val dataSourceFactory = YouTubeOkHttpDataSource.Factory(okHttpClient, bytesTransferredCounter)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
-            .setDataSourceFactory(dataSourceFactory)
-            .setLoadErrorHandlingPolicy(fastFail403And429Policy)
+        val dataSourceClient = quality.sourceTag.ifBlank { details.sourceClient ?: "unknown" }
+        val dataSourceFactory = YouTubeOkHttpDataSource.Factory(
+            okHttpClient = okHttpClient,
+            bytesTransferredCounter = bytesTransferredCounter,
+            sourceClient = dataSourceClient,
+            streamUrlRefresher = streamUrlRefresher
+        )
+        val liveMeta = details.liveDashMeta
+        val useSyntheticLiveDash = details.isLive &&
+            liveMeta != null &&
+            quality.isVideoOnly &&
+            audio != null &&
+            quality.id != "hls_auto" &&
+            quality.id != "dash_auto" &&
+            !quality.isAdaptiveTrack
 
         val metadata = MediaMetadata.Builder()
             .setTitle(details.title)
             .setArtist(details.channelName)
             .setArtworkUri(details.thumbnailUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
             .build()
+
+        if (useSyntheticLiveDash && liveMeta != null && audio != null) {
+            val liveDelayMs = (liveMeta.targetDurationSec.coerceIn(1, 10) * 6_000L).coerceAtLeast(12_000L)
+            isAdaptivePlayback = false
+            currentManifestType = "LIVE-DASH"
+            val mpdXml = buildSyntheticLiveMpdXml(
+                details = details,
+                videoOption = quality,
+                audioOption = audio,
+                meta = liveMeta
+            )
+            val mpdUri = Uri.parse("cleantuber-live://mpd/${details.videoId}/${quality.itag}.mpd")
+            val manifestDataSourceFactory = LiveManifestDataSource.Factory(
+                mpdBytes = mpdXml.toByteArray(Charsets.UTF_8)
+            )
+            val mediaItem = MediaItem.Builder()
+                .setMediaId(details.videoId)
+                .setUri(mpdUri)
+                .setMimeType(MimeTypes.APPLICATION_MPD)
+                .setLiveConfiguration(
+                    MediaItem.LiveConfiguration.Builder()
+                        .setTargetOffsetMs(liveDelayMs)
+                        .setMinOffsetMs((liveDelayMs - 4_000L).coerceAtLeast(6_000L))
+                        .setMaxOffsetMs(liveDelayMs + 23_000L)
+                        .setMinPlaybackSpeed(1.0f)
+                        .setMaxPlaybackSpeed(1.0f)
+                        .build()
+                )
+                .setMediaMetadata(metadata)
+                .build()
+            Log.d(
+                QUALITY_TAG,
+                "LIVE-DASH applyStream videoId=${details.videoId} client=${liveMeta.sourceClient} " +
+                    "quality=${quality.label} itag=${quality.itag} ${quality.width}x${quality.height}@${quality.fps} " +
+                    "codec=${quality.codec}(${quality.codecs}) audioItag=${audio.itag} " +
+                    "headSeq=${liveMeta.headSeq} targetDur=${liveMeta.targetDurationSec}s delayMs=$liveDelayMs"
+            )
+            Log.i(
+                LIVE_RELOAD_TAG,
+                "LIVE_START videoId=${details.videoId} client=${liveMeta.sourceClient} " +
+                    "quality=${quality.label} itag=${quality.itag} audioItag=${audio.itag} " +
+                    "headSeq=${liveMeta.headSeq} targetDur=${liveMeta.targetDurationSec}s delayMs=$liveDelayMs " +
+                    "serverNowMs=${liveMeta.serverNowMs}"
+            )
+            return DashMediaSource.Factory(
+                DefaultDashChunkSource.Factory(dataSourceFactory),
+                manifestDataSourceFactory
+            )
+                .setLoadErrorHandlingPolicy(fastFail403And429Policy)
+                .createMediaSource(mediaItem)
+        }
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
+            .setDataSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(fastFail403And429Policy)
 
         isAdaptivePlayback = quality.id == "hls_auto" || quality.id == "dash_auto" || quality.isAdaptiveTrack
         currentManifestType = when (quality.id) {
@@ -1388,9 +1612,10 @@ class CleanTuberPlayerManager(
             )
         }
         val videoClientParam = runCatching { Uri.parse(effectiveVideoUrl).getQueryParameter("c") }.getOrNull() ?: "-"
+        val effectiveSourceClient = quality.sourceTag.ifBlank { details.sourceClient ?: "unknown" }
         Log.d(
             TAG,
-            "applyStream videoId=${details.videoId} isLive=${details.isLive} sourceClient=${details.sourceClient ?: "unknown"} " +
+            "applyStream videoId=${details.videoId} isLive=${details.isLive} sourceClient=$effectiveSourceClient " +
                 "c=$videoClientParam manifest=$currentManifestType quality=${quality.label} videoItag=${quality.itag} " +
                 "hdr=${quality.isHdr}/${quality.hdrType} codec=${quality.codec} bitrate=${quality.bitrate / 1000}kbps " +
                 "isVideoOnly=${quality.isVideoOnly} audioItag=${audio?.itag ?: 0} " +
@@ -1428,9 +1653,10 @@ class CleanTuberPlayerManager(
     ): Int {
         val isWifi = isOnWifi()
         val activePref = if (isWifi) wifiPref else mobilePref
+        // Prefer 1440p60 as safe Auto/Wi-Fi cap for thermal headroom on mobile SoCs;
+        // 2160p (4K/4K60) remains directly selectable in the quality menu.
         return when (activePref) {
-            // Phase 2 default Auto cap: up to 1440p60 on Wi-Fi; 2160p60 selectable manually.
-            VideoQualityPreference.HIGHER_PICTURE_QUALITY -> 1440
+            VideoQualityPreference.HIGHER_PICTURE_QUALITY -> 2160
             VideoQualityPreference.AUTO -> if (isWifi) 1440 else 720
             VideoQualityPreference.DATA_SAVER -> 480
         }
@@ -1456,7 +1682,14 @@ class CleanTuberPlayerManager(
         val candidates = if (hasAudioStream) options else options.filter { !it.isVideoOnly }.ifEmpty { options }
         val allAdaptive = candidates.all { it.isAdaptiveTrack || it.id == "hls_auto" || it.id == "dash_auto" }
         if (allAdaptive) {
-            return candidates.firstOrNull { it.id == "hls_auto" } ?: candidates.first()
+            // Phase 4: Prefer DASH (.mpd) first for livestreams to unlock 1440p60 when available;
+            // fall back cleanly to HLS (.m3u8) if DASH is missing or already failed.
+            val preferDash = !liveDashFallbackDone && candidates.any { it.id == "dash_auto" }
+            return if (preferDash) {
+                candidates.first { it.id == "dash_auto" }
+            } else {
+                candidates.firstOrNull { it.id == "hls_auto" } ?: candidates.first()
+            }
         }
         val allowHdr = settingsManager.settings.value.enableHdr && !isInPipMode && displaySupportsHdr
         val prefPool = if (!allowHdr) candidates.filter { !it.isHdr }.ifEmpty { candidates } else candidates
@@ -1483,14 +1716,65 @@ class CleanTuberPlayerManager(
         }
     }
 
+    private fun buildPlaybackProgress(player: ExoPlayer, details: VideoDetails?): PlaybackProgress {
+        val isLiveStream = details?.isLive == true || player.isCurrentMediaItemLive
+        val duration = if (isLiveStream) {
+            player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        } else {
+            resolveEffectiveDurationMs(player, details)
+        }
+        val rawPos = player.currentPosition.coerceAtLeast(0L)
+        val rawLiveOffset = if (isLiveStream) {
+            val offset = player.currentLiveOffset
+            if (offset != C.TIME_UNSET && offset >= 0L) offset
+            else if (duration > 0L) (duration - rawPos).coerceAtLeast(0L)
+            else 0L
+        } else {
+            0L
+        }
+        return PlaybackProgress(
+            currentPositionMs = rawPos,
+            durationMs = duration,
+            bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
+            isLive = isLiveStream,
+            liveOffsetMs = rawLiveOffset,
+            isAtLiveEdge = !isLiveStream || rawLiveOffset <= LIVE_EDGE_THRESHOLD_MS
+        )
+    }
+
+    private fun logLiveDvrInfo(player: ExoPlayer, details: VideoDetails?) {
+        val isLiveStream = details?.isLive == true || player.isCurrentMediaItemLive
+        if (!isLiveStream) return
+        val rawUrl = _uiState.value.selectedQuality?.url.orEmpty()
+            .ifBlank { details?.dashManifestUrl.orEmpty() }
+            .ifBlank { details?.hlsManifestUrl.orEmpty() }
+        val urlHasPlaylistDuration = rawUrl.contains("playlist_duration", ignoreCase = true) ||
+            rawUrl.contains("dvr", ignoreCase = true)
+        val playlistDurParam = Regex("""playlist_duration[/=](\d+)""", RegexOption.IGNORE_CASE)
+            .find(rawUrl)?.groupValues?.get(1) ?: "-"
+        val timeline = player.currentTimeline
+        val isDynamic = if (!timeline.isEmpty) {
+            val win = androidx.media3.common.Timeline.Window()
+            timeline.getWindow(player.currentMediaItemIndex, win)
+            win.isDynamic
+        } else {
+            false
+        }
+        val durationMs = player.duration.takeIf { it != C.TIME_UNSET } ?: -1L
+        val liveOffsetMs = player.currentLiveOffset.takeIf { it != C.TIME_UNSET } ?: -1L
+        Log.d(
+            QUALITY_TAG,
+            "LIVE_DVR_INFO videoId=${details?.videoId} manifest=$currentManifestType " +
+                "isDynamic=$isDynamic durationMs=$durationMs liveOffsetMs=$liveOffsetMs " +
+                "dvrWindowFromManifest=${durationMs.takeIf { it > 0 }?.div(1000) ?: -1}s " +
+                "urlHasPlaylistDuration=$urlHasPlaylistDuration playlistDurationParam=$playlistDurParam"
+        )
+    }
+
     private fun emitCurrentProgressSnapshot() {
         val player = exoPlayer ?: return
         val details = _uiState.value.currentVideo ?: return
-        val progress = PlaybackProgress(
-            currentPositionMs = player.currentPosition.coerceAtLeast(0L),
-            durationMs = resolveEffectiveDurationMs(player, details),
-            bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
-        )
+        val progress = buildPlaybackProgress(player, details)
         if (progress != _progressState.value) {
             _progressState.value = progress
         }
@@ -1510,15 +1794,42 @@ class CleanTuberPlayerManager(
                 if (!isAppInForeground || player == null || details == null || !player.isPlaying) {
                     break
                 }
-                val progress = PlaybackProgress(
-                    currentPositionMs = player.currentPosition.coerceAtLeast(0L),
-                    durationMs = resolveEffectiveDurationMs(player, details),
-                    bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
-                )
+                val progress = buildPlaybackProgress(player, details)
                 if (progress != _progressState.value) {
                     _progressState.value = progress
                 }
-                if (SystemClock.elapsedRealtime() - lastLocalCheckpointAtMs >= LOCAL_CHECKPOINT_INTERVAL_MS) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (currentManifestType == "LIVE-DASH" && player.playbackState == Player.STATE_READY) {
+                    if (liveSmoothReadySinceMs > 0L && nowElapsed - liveSmoothReadySinceMs >= 60_000L) {
+                        liveAdaptiveFailoverCount = 0
+                        failedLiveAdaptiveClients.clear()
+                    }
+                    // Detect silent frame freeze while ExoPlayer stays in STATE_READY with playWhenReady=true.
+                    if (progress.currentPositionMs != liveLastObservedPosMs) {
+                        liveLastObservedPosMs = progress.currentPositionMs
+                        livePosFrozenSinceMs = 0L
+                    } else if (player.playWhenReady) {
+                        if (livePosFrozenSinceMs == 0L) {
+                            livePosFrozenSinceMs = nowElapsed
+                        } else if (nowElapsed - livePosFrozenSinceMs >= LIVE_FREEZE_TIMEOUT_MS) {
+                            val frozenForMs = nowElapsed - livePosFrozenSinceMs
+                            livePosFrozenSinceMs = 0L
+                            Log.w(
+                                LIVE_RELOAD_TAG,
+                                "LIVE_FREEZE_DETECTED videoId=${details.videoId} frozenMs=$frozenForMs " +
+                                    "posMs=${progress.currentPositionMs} bufMs=${progress.bufferedPositionMs} " +
+                                    "liveOffsetMs=${progress.liveOffsetMs} state=${playbackStateLabel(player.playbackState)}"
+                            )
+                            tryRefreshOrRotateLiveAdaptiveOrFallbackToHls(
+                                details = details,
+                                failingQuality = _uiState.value.selectedQuality,
+                                reason = "ready_freeze_${frozenForMs}ms",
+                                isStall = true
+                            )
+                        }
+                    }
+                }
+                if (nowElapsed - lastLocalCheckpointAtMs >= LOCAL_CHECKPOINT_INTERVAL_MS) {
                     persistCurrentProgress(progress.currentPositionMs, progress.durationMs)
                 }
                 delay(PROGRESS_POLL_INTERVAL_MS)
@@ -1574,6 +1885,23 @@ class CleanTuberPlayerManager(
             // callback value, especially when the same video is reselected quickly.
             val isLoading = when (player.playbackState) {
                 Player.STATE_BUFFERING -> {
+                    if (currentManifestType == "LIVE-DASH" && lastReadyAtMs > 0L) {
+                        if (liveBufferingStartedAtMs == 0L) {
+                            liveBufferingStartedAtMs = SystemClock.elapsedRealtime()
+                        }
+                        val posMs = player.currentPosition
+                        val bufMs = player.bufferedPosition
+                        val bufAhead = (bufMs - posMs).coerceAtLeast(0L)
+                        val offset = player.currentLiveOffset.takeIf { it != C.TIME_UNSET } ?: -1L
+                        Log.w(
+                            LIVE_RELOAD_TAG,
+                            "LIVE_BUFFERING videoId=$mediaId posMs=$posMs bufMs=$bufMs bufAheadMs=$bufAhead " +
+                                "liveOffsetMs=$offset readyElapsedMs=${SystemClock.elapsedRealtime() - lastReadyAtMs} " +
+                                "bytes=${bytesTransferredCounter.get()} seeking=$isUserSeeking " +
+                                "client=${_uiState.value.currentVideo?.sourceClient}"
+                        )
+                    }
+                    liveSmoothReadySinceMs = 0L
                     startBufferingWatchdog(mediaId)
                     val isInitialBuffering = ignoreNextBufferingEvent
                     if (isInitialBuffering) {
@@ -1605,14 +1933,31 @@ class CleanTuberPlayerManager(
                 Player.STATE_READY, Player.STATE_ENDED -> {
                     bufferingWatchdogJob?.cancel()
                     bufferingWatchdogJob = null
+                    liveSpinnerDebounceJob?.cancel()
+                    liveSpinnerDebounceJob = null
                     bufferingFallbackAttempts = 0
                     if (player.playbackState == Player.STATE_READY) {
+                        val nowReady = SystemClock.elapsedRealtime()
+                        if (currentManifestType == "LIVE-DASH") {
+                            if (liveBufferingStartedAtMs > 0L) {
+                                val bufDur = nowReady - liveBufferingStartedAtMs
+                                liveBufferingStartedAtMs = 0L
+                                val offset = player.currentLiveOffset.takeIf { it != C.TIME_UNSET } ?: -1L
+                                Log.i(
+                                    LIVE_RELOAD_TAG,
+                                    "LIVE_READY videoId=$mediaId recoveredAfterMs=$bufDur posMs=${player.currentPosition} " +
+                                        "bufMs=${player.bufferedPosition} liveOffsetMs=$offset"
+                                )
+                            }
+                            if (liveSmoothReadySinceMs == 0L) liveSmoothReadySinceMs = nowReady
+                        }
                         debugSawFirstReady = true
                         isUserSeeking = false
                         ignoreNextBufferingEvent = false
                         if (lastReadyAtMs == 0L) {
-                            lastReadyAtMs = SystemClock.elapsedRealtime()
+                            lastReadyAtMs = nowReady
                         }
+                        logLiveDvrInfo(player, _uiState.value.currentVideo)
                     }
                     if (BuildConfig.DEBUG) {
                         _debugStats.update { it.copy(playbackState = playbackStateLabel(player.playbackState)) }
@@ -1621,8 +1966,29 @@ class CleanTuberPlayerManager(
                 }
                 else -> return
             }
-            _uiState.update {
-                it.copy(isLoading = isLoading && it.errorMessage == null)
+            val isBriefLiveRebuffer = isLoading &&
+                currentManifestType == "LIVE-DASH" &&
+                lastReadyAtMs > 0L &&
+                !isUserSeeking
+            if (isBriefLiveRebuffer) {
+                // Suppress transient sub-700ms spinner flashes during live segment handoffs/drift adjustment.
+                if (liveSpinnerDebounceJob?.isActive != true) {
+                    liveSpinnerDebounceJob = scope.launch {
+                        delay(LIVE_SPINNER_DEBOUNCE_MS)
+                        val p = exoPlayer ?: return@launch
+                        if (p.playbackState == Player.STATE_BUFFERING &&
+                            p.currentMediaItem?.mediaId == stateVideoId
+                        ) {
+                            _uiState.update { it.copy(isLoading = it.errorMessage == null) }
+                        }
+                    }
+                }
+            } else {
+                liveSpinnerDebounceJob?.cancel()
+                liveSpinnerDebounceJob = null
+                _uiState.update {
+                    it.copy(isLoading = isLoading && it.errorMessage == null)
+                }
             }
             if (!isLoading) {
                 emitCurrentProgressSnapshot()
@@ -1642,16 +2008,20 @@ class CleanTuberPlayerManager(
 
         override fun onTracksChanged(tracks: Tracks) {
             val currentVideo = _uiState.value.currentVideo ?: return
+            // For synthetic live DASH, the full tier menu (1440p60/2160p60 down to 144p)
+            // is already built directly from adaptiveFormats on frame 0 — never overwrite it.
+            if (currentVideo.liveDashMeta != null && currentManifestType == "LIVE-DASH") return
             if (!currentVideo.isLive && !isAdaptivePlayback) return
             if (isVideoDisabledForPlayback) return
 
+            val manifestCodecLabel = if (currentManifestType == "DASH") "DASH" else "HLS"
             val autoOption = VideoQualityOption(
                 id = ADAPTIVE_AUTO_ID,
                 label = "Tự động",
                 resolution = "Auto",
                 height = 0,
                 fps = 0,
-                codec = if (isAdaptivePlayback && _uiState.value.selectedQuality?.id == "dash_auto") "DASH" else "HLS",
+                codec = manifestCodecLabel,
                 url = "",
                 isVideoOnly = false,
                 bitrate = 0,
@@ -1661,67 +2031,94 @@ class CleanTuberPlayerManager(
             data class BestTrackCandidate(
                 val option: VideoQualityOption,
                 val override: TrackSelectionOverride,
+                val isHdr: Boolean,
                 val codecRank: Int,
                 val bitrate: Int
             )
 
-            val bestByResFps = mutableMapOf<Pair<Int, Int>, BestTrackCandidate>()
+            val allowHdr = settingsManager.settings.value.enableHdr && !isInPipMode && displaySupportsHdr
+            val bestByTierFps = mutableMapOf<Pair<Int, Int>, BestTrackCandidate>()
             tracks.groups.forEach { group ->
                 if (group.type != C.TRACK_TYPE_VIDEO) return@forEach
                 for (trackIndex in 0 until group.length) {
                     if (!group.isTrackSupported(trackIndex)) continue
                     val format = group.getTrackFormat(trackIndex)
-                    if (format.height <= 0) continue
+                    if (format.width <= 0 && format.height <= 0) continue
+                    val isHdr = isHdrColorInfo(format.colorInfo)
+                    // Phase 4: Livestream prioritizes SDR 1440p60 first; only expose HDR when enabled + display supports HDR.
+                    if (isHdr && !allowHdr) continue
+                    // Strict real-quality gate: verify hardware decoder passes areSizeAndRateSupported(width, height, fps)
+                    // (+ 10-bit HDR profile if HDR). Never show 1440p60 if HW decoder cannot decode it.
+                    if (!VideoCodecSupport.supportsFormatWithHardwareCheck(format, isHdr)) continue
                     val codecRank = VideoCodecSupport.codecPriority(format.sampleMimeType, format.codecs)
                     if (codecRank < 0) continue
                     val fps = format.frameRate.takeIf { it.isFinite() && it > 0f }?.roundToInt() ?: 0
-                    val key = format.height to fps
+                    val tier = VideoStreamRepository.inferResolutionTier(
+                        format.width.coerceAtLeast(0),
+                        format.height.coerceAtLeast(0)
+                    )
+                    if (tier <= 0) continue
+                    val fpsBucket = if (fps >= 50) 60 else 30
+                    val key = tier to fpsBucket
                     val bitrate = format.bitrate.coerceAtLeast(0)
-                    val existing = bestByResFps[key]
-                    if (existing != null &&
-                        (existing.codecRank > codecRank ||
-                            (existing.codecRank == codecRank && existing.bitrate >= bitrate))
-                    ) {
-                        continue
+                    val existing = bestByTierFps[key]
+                    if (existing != null) {
+                        val existingBeats = when {
+                            existing.isHdr != isHdr -> !existing.isHdr // Prefer SDR when both present for same live tier
+                            existing.codecRank != codecRank -> existing.codecRank > codecRank
+                            else -> existing.bitrate >= bitrate
+                        }
+                        if (existingBeats) continue
                     }
-                    val id = "adaptive_${format.height}_$fps"
-                    val label = "${format.height}p" + if (fps > 30) "$fps" else ""
-                    bestByResFps[key] = BestTrackCandidate(
+                    val displayLabel = VideoStreamRepository.buildNormalizedQualityLabel(
+                        width = format.width.coerceAtLeast(0),
+                        height = format.height.coerceAtLeast(0),
+                        fps = fps,
+                        rawQualityLabel = "",
+                        isHdr = isHdr
+                    )
+                    val id = "adaptive_${tier}_${fpsBucket}_${if (isHdr) "hdr" else "sdr"}"
+                    bestByTierFps[key] = BestTrackCandidate(
                         option = VideoQualityOption(
                             id = id,
-                            label = label,
-                            resolution = "${format.height}p",
-                            height = format.height,
+                            label = displayLabel,
+                            resolution = "${tier}p",
+                            height = format.height.coerceAtLeast(0),
+                            width = format.width.coerceAtLeast(0),
                             fps = fps,
                             codec = format.codecs.orEmpty(),
+                            mimeType = format.sampleMimeType.orEmpty(),
                             url = "",
                             isVideoOnly = false,
                             bitrate = bitrate,
-                            isAdaptiveTrack = true
+                            isAdaptiveTrack = true,
+                            isHdr = isHdr,
+                            qualityLabel = displayLabel
                         ),
                         override = TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)),
+                        isHdr = isHdr,
                         codecRank = codecRank,
                         bitrate = bitrate
                     )
                 }
             }
 
-            if (bestByResFps.isEmpty()) {
+            if (bestByTierFps.isEmpty()) {
                 return
             }
 
             adaptiveTrackOverrides.clear()
-            bestByResFps.values.forEach { candidate ->
+            bestByTierFps.values.forEach { candidate ->
                 adaptiveTrackOverrides[candidate.option.id] = candidate.override
             }
 
-            val sortedOptions = bestByResFps.values
+            val sortedOptions = bestByTierFps.values
                 .map { it.option }
-                .sortedWith(compareByDescending<VideoQualityOption> { it.height }.thenByDescending { it.fps })
+                .sortedWith(compareByDescending<VideoQualityOption> { it.resolutionTier }.thenByDescending { it.fps })
             val distinctOptions = listOf(autoOption) + sortedOptions
 
             val tracksSummary = sortedOptions.joinToString(", ") {
-                "${it.label}[${it.codec},${it.bitrate / 1000}kbps]"
+                "${it.label}(${it.width}x${it.height}@${it.fps})[${it.codec},${it.bitrate / 1000}kbps]"
             }
             Log.d(
                 QUALITY_TAG,
@@ -1738,7 +2135,12 @@ class CleanTuberPlayerManager(
                         currentSelected.id == ADAPTIVE_AUTO_ID -> autoOption
                     distinctOptions.any { it.id == currentSelected.id } ->
                         distinctOptions.first { it.id == currentSelected.id }
-                    else -> autoOption
+                    else -> {
+                        isManualLiveTrackLocked = false
+                        lockedLiveTrackTier = 0
+                        lockedLiveTrackLabel = ""
+                        autoOption
+                    }
                 }
                 if (state.availableQualityOptions == distinctOptions && state.selectedQuality == nextSelected) {
                     state
@@ -1769,6 +2171,16 @@ class CleanTuberPlayerManager(
                     "client=${sourceClient ?: "newpipe"} c=${failingClientParam ?: "-"} httpCode=${httpCode ?: "n/a"}",
                 error
             )
+            if (currentManifestType == "LIVE-DASH" || currentManifestType == "DASH" || _uiState.value.currentVideo?.isLive == true) {
+                val offset = exoPlayer?.currentLiveOffset?.takeIf { it != C.TIME_UNSET } ?: -1L
+                Log.e(
+                    LIVE_RELOAD_TAG,
+                    "LIVE_PLAYER_ERR videoId=${_uiState.value.currentVideo?.videoId} manifest=$currentManifestType " +
+                        "err=${error.errorCodeName} http=${httpCode ?: "n/a"} client=${sourceClient ?: "-"} " +
+                        "itag=${currentQuality?.itag ?: 0} posMs=${exoPlayer?.currentPosition ?: -1L} " +
+                        "liveOffsetMs=$offset msg=${error.message}"
+                )
+            }
             val currentPlayerVideoId = exoPlayer?.currentMediaItem?.mediaId
             val stateVideoId = _uiState.value.currentVideo?.videoId
             if (currentPlayerVideoId.isNullOrBlank() || currentPlayerVideoId != stateVideoId) {
@@ -1784,12 +2196,14 @@ class CleanTuberPlayerManager(
 
             if (lastReadyAtMs > 0L && SystemClock.elapsedRealtime() - lastReadyAtMs >= LONG_PLAYBACK_RESET_MS) {
                 extractionClientRetryCount = 0
+                liveAdaptiveFailoverCount = 0
                 sameVideo403ReextractDone = false
                 rateLimit429RetryCount = 0
                 networkTimeoutRetryCount = 0
                 failedQualityIds.clear()
                 failedQualityKeys.clear()
                 failedClients.clear()
+                failedLiveAdaptiveClients.clear()
             }
             lastReadyAtMs = 0L
 
@@ -1821,6 +2235,94 @@ class CleanTuberPlayerManager(
                     }
                     return
                 }
+            }
+
+            // Phase 4: Recover BehindLiveWindow on live DASH without dropping quality to HLS.
+            val isAnyLiveDash = currentManifestType == "DASH" || currentManifestType == "LIVE-DASH"
+            if (details != null && details.isLive && isAnyLiveDash &&
+                error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
+                liveBehindWindowRetryCount < MAX_LIVE_BEHIND_WINDOW_RETRIES
+            ) {
+                liveBehindWindowRetryCount++
+                val offset = exoPlayer?.currentLiveOffset?.takeIf { it != C.TIME_UNSET } ?: -1L
+                Log.w(
+                    LIVE_RELOAD_TAG,
+                    "LIVE_BEHIND_WINDOW videoId=${details.videoId} attempt=$liveBehindWindowRetryCount/$MAX_LIVE_BEHIND_WINDOW_RETRIES liveOffsetMs=$offset"
+                )
+                Log.w(
+                    QUALITY_TAG,
+                    "LIVE DASH BehindLiveWindow recovery ($liveBehindWindowRetryCount/$MAX_LIVE_BEHIND_WINDOW_RETRIES) videoId=${details.videoId}"
+                )
+                exoPlayer?.apply {
+                    seekToDefaultPosition()
+                    prepare()
+                    playWhenReady = savedPlayWhenReady
+                }
+                return
+            }
+
+            // On synthetic LIVE-DASH error: step down to another codec/tier if decoder error,
+            // otherwise try alternate client / HLS cleanly.
+            if (details != null && details.isLive && currentManifestType == "LIVE-DASH" && !liveDashFallbackDone) {
+                val isDecErr = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+                if (isDecErr && currentQuality != null) {
+                    failedQualityKeys.add(currentQuality.blacklistKey)
+                    val altCodec = VideoStreamRepository.findSameTierAlternateCodec(
+                        rawCandidates = details.rawVideoCandidates,
+                        current = currentQuality,
+                        allowHdr = false,
+                        displaySupportsHdr = displaySupportsHdr,
+                        blacklistedKeys = failedQualityKeys
+                    )
+                    if (altCodec != null) {
+                        Log.w(QUALITY_TAG, "LIVE-DASH decoder swap ${currentQuality.label}(${currentQuality.codec}) -> ${altCodec.label}(${altCodec.codec})")
+                        switchQualityInternal(
+                            target = altCodec,
+                            updatedMenu = buildCurrentMenuOptions(details, allowHdr = false),
+                            reason = "live_dash_codec_swap",
+                            notice = null
+                        )
+                        return
+                    }
+                    val lower = VideoStreamRepository.findSdrCounterpart(
+                        rawCandidates = details.rawVideoCandidates,
+                        targetTier = currentQuality.resolutionTier - 1,
+                        blacklistedKeys = failedQualityKeys,
+                        preferCompatibleH264 = true,
+                        allowLower = true
+                    )
+                    if (lower != null) {
+                        Log.w(QUALITY_TAG, "LIVE-DASH decoder step-down ${currentQuality.label} -> ${lower.label}")
+                        switchQualityInternal(
+                            target = lower,
+                            updatedMenu = buildCurrentMenuOptions(details, allowHdr = false),
+                            reason = "live_dash_step_down",
+                            notice = "Đã hạ xuống ${lower.label}"
+                        )
+                        return
+                    }
+                }
+                tryRefreshOrRotateLiveAdaptiveOrFallbackToHls(
+                    details = details,
+                    failingQuality = currentQuality,
+                    reason = "${error.errorCodeName} httpCode=${httpCode ?: "n/a"}",
+                    isStall = false
+                )
+                return
+            }
+
+            // Phase 4: Try alternate InnerTube DASH client(s) first to preserve 1440p60 before falling back to HLS.
+            if (details != null && details.isLive && currentManifestType == "DASH" && !liveDashFallbackDone) {
+                tryAlternateLiveDashOrFallbackToHls(
+                    details = details,
+                    failingQuality = currentQuality,
+                    reason = "${error.errorCodeName} httpCode=${httpCode ?: "n/a"}",
+                    isStall = false
+                )
+                return
             }
 
             // Rule 5c: Timeout / network failure -> retry same quality with backoff; NEVER blacklist URL or itag!
@@ -2190,6 +2692,54 @@ class CleanTuberPlayerManager(
                 return@launch
             }
 
+            // On stall while synthetic LIVE-DASH is active: rotate/refresh client before falling back to HLS.
+            if (details.isLive && currentManifestType == "LIVE-DASH" && !liveDashFallbackDone) {
+                Log.w(
+                    LIVE_RELOAD_TAG,
+                    "LIVE_STALL_WATCHDOG videoId=$mediaId posMs=$position bufMs=${player.bufferedPosition} " +
+                        "liveOffsetMs=${player.currentLiveOffset.takeIf { it != C.TIME_UNSET } ?: -1L} " +
+                        "quality=${selected?.label} client=${details.sourceClient}"
+                )
+                bufferingWatchdogJob = null
+                tryRefreshOrRotateLiveAdaptiveOrFallbackToHls(
+                    details = details,
+                    failingQuality = selected,
+                    reason = "buffering_stall",
+                    isStall = true
+                )
+                return@launch
+            }
+
+            // Phase 4: On stall while live DASH is active:
+            // First try stepping down 1 tier INSIDE DASH if locked to a higher track (e.g. 1440p60 -> 1080p60).
+            // Only fall back to HLS (.m3u8) when no lower DASH tier remains.
+            if (details.isLive && currentManifestType == "DASH" && !liveDashFallbackDone) {
+                if (isManualLiveTrackLocked && lockedLiveTrackTier > 0) {
+                    val lowerDashOption = state.availableQualityOptions
+                        .filter { it.isAdaptiveTrack && it.id != ADAPTIVE_AUTO_ID && it.resolutionTier < lockedLiveTrackTier }
+                        .sortedWith(compareByDescending<VideoQualityOption> { it.resolutionTier }.thenByDescending { it.fps })
+                        .firstOrNull { it.id in adaptiveTrackOverrides }
+                    if (lowerDashOption != null) {
+                        bufferingWatchdogJob = null
+                        Log.w(
+                            QUALITY_TAG,
+                            "LIVE DASH stall step-down: $lockedLiveTrackLabel -> ${lowerDashOption.label} (staying on DASH)"
+                        )
+                        showFallbackNotice("DASH chậm — đã hạ xuống ${lowerDashOption.label}")
+                        switchQuality(lowerDashOption)
+                        return@launch
+                    }
+                }
+                bufferingWatchdogJob = null
+                tryAlternateLiveDashOrFallbackToHls(
+                    details = details,
+                    failingQuality = selected,
+                    reason = "buffering_stall",
+                    isStall = true
+                )
+                return@launch
+            }
+
             if (selected != null) failedQualityIds += selected.id
 
             if (selected?.isVideoOnly == true && audioCandidateIndex < 1 &&
@@ -2291,6 +2841,504 @@ class CleanTuberPlayerManager(
         }
     }
 
+    private fun tryAlternateLiveDashOrFallbackToHls(
+        details: VideoDetails,
+        failingQuality: VideoQualityOption?,
+        reason: String,
+        isStall: Boolean
+    ) {
+        val urlClient = failingQuality?.url?.takeIf(String::isNotBlank)?.let { raw ->
+            runCatching {
+                val uri = Uri.parse(raw)
+                uri.getQueryParameter("c") ?: uri.pathSegments.let { segs ->
+                    val idx = segs.indexOfFirst { it.equals("c", ignoreCase = true) }
+                    if (idx >= 0 && idx + 1 < segs.size) segs[idx + 1] else null
+                }
+            }.getOrNull()
+        }
+        val failingTag = failingQuality?.sourceTag?.takeIf { it.isNotBlank() }
+            ?: details.sourceClient?.takeIf { it.isNotBlank() }
+        val namespacedKey = buildNamespacedClientKey(failingTag, urlClient)
+        if (namespacedKey != "UNKNOWN") {
+            failedLiveDashClients.add(namespacedKey)
+        }
+        if (failingTag?.equals("NEWPIPE", ignoreCase = true) == true) {
+            failedLiveDashClients.add("NEWPIPE")
+        }
+
+        if (liveDashClientRetryCount < MAX_LIVE_DASH_CLIENT_RETRIES) {
+            val attempt = ++liveDashClientRetryCount
+            val videoId = details.videoId
+            val excludedSnapshot = failedLiveDashClients.toSet()
+            Log.w(
+                QUALITY_TAG,
+                "LIVE DASH retry alternate client ($attempt/$MAX_LIVE_DASH_CLIENT_RETRIES) " +
+                    "videoId=$videoId reason=$reason excluded=$excludedSnapshot"
+            )
+            liveDashRetryJob?.cancel()
+            liveDashRetryJob = scope.launch {
+                val altDash = streamRepository.probeAlternateLiveDash(
+                    videoId = videoId,
+                    excludedClients = excludedSnapshot
+                )
+                if (_uiState.value.currentVideo?.videoId != videoId) return@launch
+                if (altDash != null) {
+                    val currentDetails = _uiState.value.currentVideo ?: return@launch
+                    val existingHls = currentDetails.qualityOptions.firstOrNull { it.id == "hls_auto" }
+                        ?: currentDetails.hlsManifestUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                            VideoQualityOption(
+                                id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                                codec = "HLS", url = url, isVideoOnly = false, bitrate = 0,
+                                sourceTag = currentDetails.sourceClient ?: "unknown"
+                            )
+                        }
+                    val mergedFallbacks = listOfNotNull(altDash, existingHls)
+                    val updatedDetails = currentDetails.copy(
+                        qualityOptions = mergedFallbacks,
+                        dashManifestUrl = altDash.url,
+                        sourceClient = altDash.sourceTag.ifBlank { currentDetails.sourceClient }
+                    )
+                    isManualLiveTrackLocked = false
+                    lockedLiveTrackTier = 0
+                    lockedLiveTrackLabel = ""
+                    adaptiveTrackOverrides.clear()
+                    _uiState.update {
+                        it.copy(
+                            currentVideo = updatedDetails,
+                            selectedQuality = altDash,
+                            availableQualityOptions = mergedFallbacks,
+                            isLoading = true,
+                            errorMessage = null
+                        )
+                    }
+                    Log.d(
+                        QUALITY_TAG,
+                        "LIVE DASH switched to alternate client=${altDash.sourceTag} videoId=$videoId"
+                    )
+                    resetStabilityCountersAndStartCooldown("live_dash_alt_client")
+                    applyStreamToPlayer(
+                        details = updatedDetails,
+                        quality = altDash,
+                        audio = null,
+                        positionMs = C.TIME_UNSET,
+                        playWhenReady = true
+                    )
+                } else {
+                    fallbackLiveDashToHls(
+                        details = _uiState.value.currentVideo ?: details,
+                        reason = reason,
+                        isStall = isStall
+                    )
+                }
+            }
+            return
+        }
+
+        fallbackLiveDashToHls(details = details, reason = reason, isStall = isStall)
+    }
+
+    private fun buildSyntheticLiveMpdXml(
+        details: VideoDetails,
+        videoOption: VideoQualityOption,
+        audioOption: AudioStreamOption,
+        meta: LiveDashStreamMeta
+    ): String {
+        val segDurSec = meta.targetDurationSec.coerceIn(1, 10)
+        val segDurMs = segDurSec * 1_000L
+        val availabilityStartMs = meta.serverNowMs - meta.headSeq * segDurMs
+        val availabilityStartTime = Instant.ofEpochMilli(availabilityStartMs).toString()
+        val serverNowIso = Instant.ofEpochMilli(meta.serverNowMs).toString()
+        val liveAvailableSec = (meta.headSeq * segDurSec).coerceAtLeast(30L)
+        val dvrSec = if (meta.maxDvrDurationSec > 0L) {
+            minOf(meta.maxDvrDurationSec, liveAvailableSec)
+        } else {
+            minOf(14_400L, liveAvailableSec)
+        }
+        val delaySec = (segDurSec * 6).coerceAtLeast(12)
+        val minBufSec = (segDurSec * 2).coerceAtLeast(4)
+
+        val videoMime = videoOption.mimeType.ifBlank {
+            if (videoOption.codec.equals("VP9", ignoreCase = true)) "video/webm" else "video/mp4"
+        }
+        val videoCodecs = videoOption.codecs.ifBlank {
+            when {
+                videoOption.codec.equals("VP9", ignoreCase = true) -> "vp9"
+                videoOption.codec.equals("AV1", ignoreCase = true) -> "av01.0.12M.08"
+                else -> "avc1.4D402A"
+            }
+        }
+        val videoWidth = videoOption.width.takeIf { it > 0 } ?: (videoOption.height * 16 / 9)
+        val videoHeight = videoOption.height.coerceAtLeast(144)
+        val videoFps = videoOption.fps.coerceAtLeast(30)
+        val videoBandwidth = videoOption.bitrate.coerceAtLeast(500_000)
+        val cleanVideoUrl = stripSqQueryParam(videoOption.url)
+        val videoSep = if (cleanVideoUrl.contains("?")) "&amp;" else "?"
+        val videoTemplate = escapeXmlDashTemplate(cleanVideoUrl) + "${videoSep}sq=\$Number\$"
+
+        val audioMime = audioOption.mimeType.ifBlank { "audio/mp4" }
+        val audioCodecs = audioOption.codec.ifBlank { "mp4a.40.2" }
+        val audioSampleRate = if (audioOption.itag == 139) 22050 else 44100
+        val audioBandwidth = audioOption.bitrate.coerceAtLeast(64_000)
+        val cleanAudioUrl = stripSqQueryParam(audioOption.url)
+        val audioSep = if (cleanAudioUrl.contains("?")) "&amp;" else "?"
+        val audioTemplate = escapeXmlDashTemplate(cleanAudioUrl) + "${audioSep}sq=\$Number\$"
+
+        return buildString(1_300) {
+            append("""<?xml version="1.0" encoding="UTF-8"?>""")
+            append(
+                """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" """ +
+                    """profiles="urn:mpeg:dash:profile:isoff-live:2011" """ +
+                    """type="dynamic" """ +
+                    """availabilityStartTime="$availabilityStartTime" """ +
+                    """publishTime="$availabilityStartTime" """ +
+                    """minimumUpdatePeriod="PT3600S" """ +
+                    """timeShiftBufferDepth="PT${dvrSec}S" """ +
+                    """suggestedPresentationDelay="PT${delaySec}S" """ +
+                    """minBufferTime="PT${minBufSec}S">"""
+            )
+            append("""<Period id="0" start="PT0S">""")
+            append("""<AdaptationSet id="0" contentType="video" mimeType="$videoMime" segmentAlignment="true" startWithSAP="1">""")
+            append(
+                """<Representation id="${videoOption.itag.takeIf { it > 0 } ?: 1}" """ +
+                    """codecs="$videoCodecs" width="$videoWidth" height="$videoHeight" """ +
+                    """frameRate="$videoFps" bandwidth="$videoBandwidth">"""
+            )
+            append("""<SegmentTemplate timescale="1000" duration="$segDurMs" startNumber="0" media="$videoTemplate"/>""")
+            append("""</Representation></AdaptationSet>""")
+            append("""<AdaptationSet id="1" contentType="audio" mimeType="$audioMime" segmentAlignment="true" startWithSAP="1">""")
+            append(
+                """<Representation id="${audioOption.itag.takeIf { it > 0 } ?: 140}" """ +
+                    """codecs="$audioCodecs" audioSamplingRate="$audioSampleRate" bandwidth="$audioBandwidth">"""
+            )
+            append("""<SegmentTemplate timescale="1000" duration="$segDurMs" startNumber="0" media="$audioTemplate"/>""")
+            append("""</Representation></AdaptationSet>""")
+            append("""</Period>""")
+            // Lock ExoPlayer's live edge directly to YouTube's server clock (immune to phone clock skew).
+            append("""<UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="$serverNowIso"/>""")
+            append("""</MPD>""")
+        }
+    }
+
+    private fun resetInlineRefreshState(videoId: String?) {
+        synchronized(inlineRefreshLock) {
+            freshUrlsByItag.clear()
+            replacedEis.clear()
+            inlineRefreshVideoId = videoId
+            inlineRefreshActiveClient = null
+            inlineRefreshHasReplacements = false
+            lastInlineRefreshAtMs = 0L
+            consecutiveInlineRefreshFailures = 0
+        }
+    }
+
+    /**
+     * Thread-safe, single-flight HTTP 403 `ei` refresher passed into `YouTubeOkHttpDataSource`.
+     * When video + audio tracks both hit HTTP 403 simultaneously on the same expired `ei`,
+     * only ONE `/youtubei/v1/player` request runs (~250–400ms); the other track reuses the
+     * fresh URL instantly in 0ms. All subsequent chunks/segments rewrite to the fresh `ei`
+     * before hitting the network, eliminating both reloads and freezes on LIVE and VOD.
+     */
+    private val streamUrlRefresher = object : YouTubeOkHttpDataSource.StreamUrlRefresher {
+        override fun resolveLatestUri(originalUri: Uri, clientHint: String?): Uri? {
+            if (!inlineRefreshHasReplacements) return null
+            if (inlineRefreshVideoId != lastLoadedVideoId) return null
+            val ei = extractUriParam(originalUri, "ei") ?: return null
+            if (ei !in replacedEis) return null
+            val itag = extractUriParam(originalUri, "itag")?.toIntOrNull() ?: return null
+            val freshBase = freshUrlsByItag[itag] ?: return null
+            return attachLiveSqIfPresent(freshBase, originalUri)
+        }
+
+        override fun refreshAfterHttp403(failingUri: Uri, clientHint: String?): Uri? {
+            if (BuildConfig.DEBUG && _debugStats.value.simulateHttp403) return null
+            val path = failingUri.path?.lowercase().orEmpty()
+            if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return null
+            if (!path.contains("videoplayback")) return null
+
+            val details = _uiState.value.currentVideo ?: return null
+            val videoId = details.videoId
+            if (videoId.isBlank() || videoId != lastLoadedVideoId) return null
+            val itag = extractUriParam(failingUri, "itag")?.toIntOrNull() ?: return null
+            val oldEi = extractUriParam(failingUri, "ei")
+            val isLive = details.isLive
+
+            synchronized(inlineRefreshLock) {
+                if (inlineRefreshVideoId != videoId) {
+                    freshUrlsByItag.clear()
+                    replacedEis.clear()
+                    inlineRefreshVideoId = videoId
+                    inlineRefreshActiveClient = null
+                    inlineRefreshHasReplacements = false
+                }
+                // Fast path: the sibling track (audio or video) already refreshed this exact `ei`!
+                if (oldEi != null && oldEi in replacedEis) {
+                    freshUrlsByItag[itag]?.let { cached ->
+                        Log.i(
+                            LIVE_RELOAD_TAG,
+                            "INLINE_403_CACHE_HIT videoId=$videoId itag=$itag oldEi=${oldEi.take(8)} " +
+                                "sq=${extractUriParam(failingUri, "sq") ?: "-"}"
+                        )
+                        return attachLiveSqIfPresent(cached, failingUri)
+                    }
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (lastInlineRefreshAtMs > 0L && now - lastInlineRefreshAtMs < MIN_INLINE_REFRESH_INTERVAL_MS) {
+                    Log.w(
+                        LIVE_RELOAD_TAG,
+                        "INLINE_403_COOLDOWN videoId=$videoId itag=$itag elapsedMs=${now - lastInlineRefreshAtMs}"
+                    )
+                    return null
+                }
+                if (consecutiveInlineRefreshFailures >= MAX_CONSECUTIVE_INLINE_REFRESH_FAILURES) {
+                    Log.w(
+                        LIVE_RELOAD_TAG,
+                        "INLINE_403_CAP_REACHED videoId=$videoId failures=$consecutiveInlineRefreshFailures"
+                    )
+                    return null
+                }
+
+                val startMs = SystemClock.elapsedRealtime()
+                val preferredClient = inlineRefreshActiveClient
+                    ?: clientHint
+                    ?: details.sourceClient
+                lastInlineRefreshAtMs = startMs
+                val refreshed = streamRepository.refreshItagUrlsBlocking(
+                    videoId = videoId,
+                    preferredClient = preferredClient,
+                    isLive = isLive
+                )
+                val tookMs = SystemClock.elapsedRealtime() - startMs
+                val newClient = refreshed?.first
+                val newUrlMap = refreshed?.second
+                val newBaseUrl = newUrlMap?.get(itag)
+                if (newClient != null && newUrlMap != null && !newBaseUrl.isNullOrBlank()) {
+                    val newEi = runCatching { Uri.parse(newBaseUrl).getQueryParameter("ei") }.getOrNull()
+                    if (newEi != null && newEi == oldEi) {
+                        consecutiveInlineRefreshFailures++
+                        Log.w(
+                            LIVE_RELOAD_TAG,
+                            "INLINE_403_SAME_EI videoId=$videoId client=$newClient itag=$itag ei=${newEi.take(8)} tookMs=$tookMs"
+                        )
+                        return null
+                    }
+                    freshUrlsByItag.putAll(newUrlMap)
+                    if (oldEi != null) replacedEis.add(oldEi)
+                    inlineRefreshActiveClient = newClient
+                    inlineRefreshHasReplacements = true
+                    consecutiveInlineRefreshFailures = 0
+                    Log.i(
+                        LIVE_RELOAD_TAG,
+                        "INLINE_403_REFRESH_OK videoId=$videoId isLive=$isLive client=$newClient itag=$itag " +
+                            "oldEi=${oldEi?.take(8) ?: "-"} newEi=${newEi?.take(8) ?: "-"} " +
+                            "sq=${extractUriParam(failingUri, "sq") ?: "-"} urls=${newUrlMap.size} tookMs=$tookMs"
+                    )
+                    return attachLiveSqIfPresent(newBaseUrl, failingUri)
+                }
+                consecutiveInlineRefreshFailures++
+                Log.w(
+                    LIVE_RELOAD_TAG,
+                    "INLINE_403_REFRESH_FAIL videoId=$videoId isLive=$isLive itag=$itag " +
+                        "preferred=$preferredClient failures=$consecutiveInlineRefreshFailures tookMs=$tookMs"
+                )
+                return null
+            }
+        }
+    }
+
+    private fun extractUriParam(uri: Uri, key: String): String? {
+        uri.getQueryParameter(key)?.takeIf { it.isNotBlank() }?.let { return it }
+        val segments = uri.pathSegments
+        for (i in 0 until segments.size - 1) {
+            if (segments[i].equals(key, ignoreCase = true)) {
+                return segments[i + 1].takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun attachLiveSqIfPresent(freshBaseUrl: String, originalUri: Uri): Uri {
+        val sq = extractUriParam(originalUri, "sq") ?: return Uri.parse(freshBaseUrl)
+        val clean = stripSqQueryParam(freshBaseUrl)
+        return Uri.parse(clean).buildUpon().appendQueryParameter("sq", sq).build()
+    }
+
+    private fun stripSqQueryParam(url: String): String = runCatching {
+        val uri = Uri.parse(url)
+        if (uri.getQueryParameter("sq") == null) return@runCatching url
+        val builder = uri.buildUpon().clearQuery()
+        for (name in uri.queryParameterNames) {
+            if (!name.equals("sq", ignoreCase = true)) {
+                uri.getQueryParameters(name).forEach { value ->
+                    builder.appendQueryParameter(name, value)
+                }
+            }
+        }
+        builder.build().toString()
+    }.getOrDefault(url)
+
+    private fun tryRefreshOrRotateLiveAdaptiveOrFallbackToHls(
+        details: VideoDetails,
+        failingQuality: VideoQualityOption?,
+        reason: String,
+        isStall: Boolean
+    ) {
+        val failingTag = failingQuality?.sourceTag?.takeIf { it.isNotBlank() }
+            ?: details.liveDashMeta?.sourceClient?.takeIf { it.isNotBlank() }
+            ?: details.sourceClient?.takeIf { it.isNotBlank() }
+        val cleanClient = failingTag.orEmpty()
+            .uppercase()
+            .removePrefix("INNERTUBE:")
+            .removePrefix("IT:")
+            .removePrefix("NEWPIPE:")
+        if (cleanClient.isNotBlank() && cleanClient != "UNKNOWN") {
+            failedLiveAdaptiveClients.add("IT:$cleanClient")
+            failedLiveAdaptiveClients.add(cleanClient)
+        }
+
+        if (liveAdaptiveFailoverCount < MAX_LIVE_ADAPTIVE_FAILOVERS) {
+            val attempt = ++liveAdaptiveFailoverCount
+            val videoId = details.videoId
+            val desiredTier = failingQuality?.resolutionTier ?: 1440
+            // Try remaining clients first; if all 3 already tried once, clear exclusion to allow fresh URL refresh.
+            val excludedSnapshot = if (failedLiveAdaptiveClients.count { it.startsWith("IT:") } >= 3) {
+                failedLiveAdaptiveClients.clear()
+                emptySet()
+            } else {
+                failedLiveAdaptiveClients.toSet()
+            }
+            Log.w(
+                QUALITY_TAG,
+                "LIVE-DASH failover ($attempt/$MAX_LIVE_ADAPTIVE_FAILOVERS) videoId=$videoId " +
+                    "from=$cleanClient tier=${desiredTier}p reason=$reason excluded=$excludedSnapshot"
+            )
+            Log.w(
+                LIVE_RELOAD_TAG,
+                "LIVE_FAILOVER attempt=$attempt/$MAX_LIVE_ADAPTIVE_FAILOVERS videoId=$videoId " +
+                    "from=$cleanClient tier=${desiredTier}p reason=$reason"
+            )
+            liveDashRetryJob?.cancel()
+            liveDashRetryJob = scope.launch {
+                val settings = settingsManager.settings.value
+                val refreshed = streamRepository.extractVerifiedLiveAdaptive(
+                    videoId = videoId,
+                    audioPreference = settings.audioQuality,
+                    preferCompatibleH264 = currentPreferCompatibleH264,
+                    excludedClients = excludedSnapshot,
+                    fallbackHlsUrl = details.hlsManifestUrl,
+                    fallbackDashUrl = details.dashManifestUrl
+                )
+                if (_uiState.value.currentVideo?.videoId != videoId) return@launch
+                val refreshedAudio = refreshed?.bestAudioStream
+                if (refreshed != null && refreshed.liveDashMeta != null && refreshedAudio != null) {
+                    val refreshedMenu = buildCurrentMenuOptions(refreshed, allowHdr = false)
+                    val target = refreshedMenu.firstOrNull { it.resolutionTier == desiredTier }
+                        ?: refreshedMenu.firstOrNull { it.resolutionTier <= desiredTier }
+                        ?: refreshedMenu.firstOrNull()
+                    if (target != null) {
+                        val mergedDetails = refreshed.copy(
+                            title = refreshed.title.ifBlank { details.title },
+                            channelName = refreshed.channelName.ifBlank { details.channelName },
+                            channelUrl = refreshed.channelUrl.ifBlank { details.channelUrl },
+                            channelAvatarUrl = refreshed.channelAvatarUrl.ifBlank { details.channelAvatarUrl },
+                            thumbnailUrl = refreshed.thumbnailUrl.ifBlank { details.thumbnailUrl },
+                            description = refreshed.description.ifBlank { details.description },
+                            relatedVideos = refreshed.relatedVideos.ifEmpty { details.relatedVideos },
+                            hlsManifestUrl = refreshed.hlsManifestUrl ?: details.hlsManifestUrl,
+                            dashManifestUrl = refreshed.dashManifestUrl ?: details.dashManifestUrl
+                        )
+                        Log.d(
+                            QUALITY_TAG,
+                            "LIVE-DASH failover SUCCESS videoId=$videoId client=${refreshed.sourceClient} " +
+                                "quality=${target.label} itag=${target.itag}"
+                        )
+                        resetStabilityCountersAndStartCooldown("live_dash_adaptive_failover")
+                        _uiState.update {
+                            it.copy(
+                                currentVideo = mergedDetails,
+                                selectedQuality = target,
+                                availableQualityOptions = refreshedMenu,
+                                isLoading = true,
+                                errorMessage = null,
+                                activeFormatIsHdr = target.isHdr
+                            )
+                        }
+                        applyStreamToPlayer(
+                            details = mergedDetails,
+                            quality = target,
+                            audio = refreshedAudio,
+                            positionMs = C.TIME_UNSET,
+                            playWhenReady = true
+                        )
+                        return@launch
+                    }
+                }
+                fallbackLiveDashToHls(
+                    details = _uiState.value.currentVideo ?: details,
+                    reason = reason,
+                    isStall = isStall
+                )
+            }
+            return
+        }
+
+        fallbackLiveDashToHls(details = details, reason = reason, isStall = isStall)
+    }
+
+    private fun escapeXmlDashTemplate(url: String): String = url
+        .replace("$", "$$")
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
+    private fun fallbackLiveDashToHls(
+        details: VideoDetails,
+        reason: String,
+        isStall: Boolean
+    ) {
+        val hlsOption = details.qualityOptions.firstOrNull { it.id == "hls_auto" }
+            ?: details.hlsManifestUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                VideoQualityOption(
+                    id = "hls_auto", label = "Tự động", resolution = "Auto", height = 720, fps = 30,
+                    codec = "HLS", url = url, isVideoOnly = false, bitrate = 0,
+                    sourceTag = details.sourceClient ?: "unknown"
+                )
+            }
+        if (hlsOption == null) {
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isPlaying = false,
+                    errorMessage = "Không nạp được luồng trực tiếp DASH ($reason)."
+                )
+            }
+            return
+        }
+        liveDashFallbackDone = true
+        isManualLiveTrackLocked = false
+        lockedLiveTrackTier = 0
+        lockedLiveTrackLabel = ""
+        adaptiveTrackOverrides.clear()
+        Log.w(
+            QUALITY_TAG,
+            "LIVE FALLBACK DASH->HLS videoId=${details.videoId} reason=$reason failedClients=$failedLiveDashClients"
+        )
+        Log.e(
+            LIVE_RELOAD_TAG,
+            "LIVE_FALLBACK_HLS videoId=${details.videoId} reason=$reason failedClients=$failedLiveDashClients failedAdaptive=$failedLiveAdaptiveClients"
+        )
+        switchQualityInternal(
+            target = hlsOption,
+            updatedMenu = listOf(hlsOption),
+            reason = if (isStall) "live_dash_stall_to_hls" else "live_dash_to_hls",
+            notice = if (isStall) {
+                "DASH chậm — đã chuyển sang HLS ổn định"
+            } else {
+                "Không nạp được DASH — đã chuyển sang HLS ổn định"
+            }
+        )
+    }
+
     private fun pickFallbackQuality(
         options: List<VideoQualityOption>,
         failedHeight: Int?,
@@ -2348,11 +3396,27 @@ class CleanTuberPlayerManager(
                     format.width.coerceAtLeast(0),
                     format.height.coerceAtLeast(0)
                 )
+                val activeTrackFps = if (reportedFps <= 0) {
+                    exoPlayer?.currentTracks?.groups
+                        ?.asSequence()
+                        ?.filter { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+                        ?.flatMap { group ->
+                            (0 until group.length)
+                                .asSequence()
+                                .filter { group.isTrackSelected(it) }
+                                .map { group.getTrackFormat(it).frameRate }
+                        }
+                        ?.firstOrNull { it.isFinite() && it > 0f }
+                        ?.roundToInt() ?: 0
+                } else {
+                    0
+                }
                 // Media3 container Format.frameRate is often UNSET (-1f) on WebM/VP9/AV1 adaptive streams;
-                // fall back to the matched stream's real fps only when the resolution tier matches.
+                // fall back to active selected track fps, then matching selectedQuality fps.
                 val resolvedFps = when {
                     reportedFps > 0 -> reportedFps
-                    nextSelected != null && !nextSelected.isAdaptiveTrack && nextSelected.resolutionTier == realTier -> nextSelected.fps
+                    activeTrackFps > 0 -> activeTrackFps
+                    nextSelected != null && nextSelected.resolutionTier == realTier && nextSelected.fps > 0 -> nextSelected.fps
                     else -> 0
                 }
                 val realFormatLabel = if (format.width > 0 || format.height > 0) {
@@ -2392,13 +3456,23 @@ class CleanTuberPlayerManager(
                     )
                 }
             }
+            if (isManualLiveTrackLocked && format.width > 0 && format.height > 0) {
+                val actualTier = VideoStreamRepository.inferResolutionTier(format.width, format.height)
+                if (lockedLiveTrackTier > 0 && actualTier != lockedLiveTrackTier) {
+                    Log.w(
+                        QUALITY_TAG,
+                        "LIVE DRIFT DETECTED locked=$lockedLiveTrackLabel(${lockedLiveTrackTier}p) " +
+                            "actual=${format.width}x${format.height}@${format.frameRate} manifest=$currentManifestType"
+                    )
+                }
+            }
             Log.d(
                 QUALITY_TAG,
                 "videoInput videoId=${video?.videoId} isLive=${video?.isLive} " +
                     "size=${format.width}x${format.height} fps=${format.frameRate} " +
                     "mime=${format.sampleMimeType} codecs=${format.codecs} " +
                     "bitrate=${format.bitrate.coerceAtLeast(0) / 1000}kbps " +
-                    "colorInfo=[$colorStr] isHdr=$isHdr " +
+                    "colorInfo=[$colorStr] isHdr=$isHdr locked=$isManualLiveTrackLocked " +
                     "decoder=$currentDecoderName sourceClient=${video?.sourceClient ?: "unknown"} manifest=$currentManifestType"
             )
         }
@@ -2423,8 +3497,8 @@ class CleanTuberPlayerManager(
             }
             Log.d(
                 PHASE1_TAG,
-                "downstreamVideo videoId=${_uiState.value.currentVideo?.videoId} " +
-                    "size=${format.width}x${format.height} fps=${format.frameRate} " +
+                "downstreamVideo videoId=${_uiState.value.currentVideo?.videoId} manifest=$currentManifestType " +
+                    "locked=$isManualLiveTrackLocked size=${format.width}x${format.height} fps=${format.frameRate} " +
                     "codecs=${format.codecs} br=${format.bitrate.coerceAtLeast(0) / 1000}kbps " +
                     "colorInfo=[$colorStr]"
             )
@@ -2478,6 +3552,12 @@ class CleanTuberPlayerManager(
                     Log.w(
                         TAG,
                         "High drop ratio ${(dropRatio * 100).roundToInt()}% ($consecutiveHighDropWindows/$DROPPED_FRAMES_CONSECUTIVE_WINDOWS)"
+                    )
+                    Log.w(
+                        LIVE_RELOAD_TAG,
+                        "FRAME_DROP videoId=${_uiState.value.currentVideo?.videoId} dropped=$droppedFrames/${elapsedMs}ms " +
+                            "ratio=${(dropRatio * 100).roundToInt()}% decoder=$currentDecoderName " +
+                            "quality=${_uiState.value.selectedQuality?.label} streak=$consecutiveHighDropWindows/$DROPPED_FRAMES_CONSECUTIVE_WINDOWS"
                     )
                     if (consecutiveHighDropWindows >= DROPPED_FRAMES_CONSECUTIVE_WINDOWS) {
                         consecutiveHighDropWindows = 0
@@ -2560,6 +3640,16 @@ class CleanTuberPlayerManager(
             val httpCode = (error as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             if (BuildConfig.DEBUG && httpCode != null) {
                 _debugStats.update { it.copy(lastHttpCode = httpCode) }
+            }
+            if (currentManifestType == "LIVE-DASH" || currentManifestType == "DASH") {
+                val uri = loadEventInfo.uri
+                Log.w(
+                    LIVE_RELOAD_TAG,
+                    "LOAD_ERR videoId=${_uiState.value.currentVideo?.videoId} manifest=$currentManifestType " +
+                        "http=${httpCode ?: "n/a"} track=${mediaLoadData.trackType} " +
+                        "itag=${uri.getQueryParameter("itag") ?: "-"} sq=${uri.getQueryParameter("sq") ?: "-"} " +
+                        "err=${error.javaClass.simpleName}:${error.message}"
+                )
             }
             Log.w(
                 TAG,
@@ -2720,6 +3810,7 @@ class CleanTuberPlayerManager(
     companion object {
         private const val TAG = "CleanTuberPlayer"
         private const val QUALITY_TAG = "CleanTuberQuality"
+        private const val LIVE_RELOAD_TAG = "CleanTuberLiveReload"
         private const val PHASE1_TAG = "CleanTuberPhase1"
         private const val LOCAL_CHECKPOINT_INTERVAL_MS = 5_000L
         private const val PROGRESS_POLL_INTERVAL_MS = 1_000L
@@ -2735,6 +3826,9 @@ class CleanTuberPlayerManager(
         private const val LONG_PLAYBACK_RESET_MS = 15_000L
         private const val MAX_BUFFERING_FALLBACKS = 2
         private const val MAX_EXTRACTION_CLIENT_RETRIES = 3
+        private const val MAX_LIVE_DASH_CLIENT_RETRIES = 2
+        private const val MAX_LIVE_ADAPTIVE_FAILOVERS = 3
+        private const val MAX_LIVE_BEHIND_WINDOW_RETRIES = 2
         private const val MAX_SESSION_EXTRACTION_RETRIES = 6
         private const val MAX_429_RETRIES = 2
         private const val MAX_NETWORK_RETRIES = 3
@@ -2743,7 +3837,12 @@ class CleanTuberPlayerManager(
         private const val FALLBACK_COOLDOWN_MS = 18_000L
         private const val SEEK_DROP_GRACE_MS = 3_500L
         private const val DROPPED_FRAMES_RATIO_THRESHOLD = 0.10f
-        private const val DROPPED_FRAMES_CONSECUTIVE_WINDOWS = 3
+        private const val DROPPED_FRAMES_CONSECUTIVE_WINDOWS = 2
+        private const val LIVE_EDGE_THRESHOLD_MS = 28_000L
+        private const val LIVE_SPINNER_DEBOUNCE_MS = 700L
+        private const val LIVE_FREEZE_TIMEOUT_MS = 6_000L
+        private const val MIN_INLINE_REFRESH_INTERVAL_MS = 3_000L
+        private const val MAX_CONSECUTIVE_INLINE_REFRESH_FAILURES = 3
         private const val ADAPTIVE_AUTO_ID = "adaptive_auto"
     }
 
@@ -2776,6 +3875,31 @@ internal object VideoCodecSupport {
             (lower.contains("av1") || lower.contains("av01")) && supportsHardwareAv1 -> 2
             lower.contains("h264") || lower.contains("avc") -> 1
             else -> 0
+        }
+    }
+
+    /** Verifies real HW decoder support for a Media3 Format (live DASH/HLS representations). */
+    fun supportsFormatWithHardwareCheck(format: Format, isHdr: Boolean): Boolean {
+        val mime = format.sampleMimeType?.takeIf { it.isNotBlank() } ?: run {
+            val c = format.codecs.orEmpty().lowercase()
+            when {
+                c.contains("vp9") || c.contains("vp09") -> MimeTypes.VIDEO_VP9
+                c.contains("av1") || c.contains("av01") -> MimeTypes.VIDEO_AV1
+                c.contains("avc") || c.contains("h264") -> MimeTypes.VIDEO_H264
+                else -> return codecPriority(format.sampleMimeType, format.codecs) >= 0
+            }
+        }
+        val w = if (format.width > 0) format.width else (format.height.coerceAtLeast(0) * 16 / 9)
+        val h = format.height.coerceAtLeast(0)
+        val fps = format.frameRate.takeIf { it.isFinite() && it > 0f }?.toDouble() ?: 30.0
+        if (w <= 0 || h <= 0) return false
+        return when {
+            mime.equals(MimeTypes.VIDEO_VP9, true) ->
+                supportsHardwareVp9 && probeHardwareDecoder(mime, w, h, fps, require10BitHdr = isHdr)
+            mime.equals(MimeTypes.VIDEO_AV1, true) ->
+                supportsHardwareAv1 && probeHardwareDecoder(mime, w, h, fps, require10BitHdr = isHdr)
+            isHdr -> false
+            else -> true
         }
     }
 
@@ -2894,7 +4018,10 @@ internal object VideoCodecSupport {
                 ?: return@any false
             val caps = info.getCapabilitiesForType(matchingType)
             val videoCaps = caps.videoCapabilities ?: return@any false
-            if (!videoCaps.areSizeAndRateSupported(width, height, fps)) return@any false
+            val normalizedFps = if (fps in 59.5..61.0) 60.0 else fps
+            val sizeRateOk = videoCaps.areSizeAndRateSupported(width, height, normalizedFps) ||
+                (normalizedFps >= 59.5 && videoCaps.areSizeAndRateSupported(width, height, 59.0))
+            if (!sizeRateOk) return@any false
             if (!require10BitHdr) return@any true
             caps.profileLevels.any { pl ->
                 when {
@@ -2927,4 +4054,62 @@ internal object VideoCodecSupport {
     }
 
     private fun yn(v: Boolean): String = if (v) "Y" else "N"
+}
+
+/**
+ * In-memory DataSource serving a dynamically synthesized MPEG-DASH MPD manifest
+ * for live YouTube streams backed by VISIONOS/IOS `adaptiveFormats` (`&sq=$Number$`).
+ */
+@OptIn(UnstableApi::class)
+private class LiveManifestDataSource(
+    private val mpdBytes: ByteArray
+) : BaseDataSource(/* isNetwork = */ false) {
+
+    class Factory(
+        private val mpdBytes: ByteArray
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource = LiveManifestDataSource(mpdBytes)
+    }
+
+    private var uri: Uri? = null
+    private var readPosition = 0
+    private var bytesRemaining = 0
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        uri = dataSpec.uri
+        transferInitializing(dataSpec)
+        val start = dataSpec.position.coerceAtLeast(0L).toInt().coerceAtMost(mpdBytes.size)
+        readPosition = start
+        val available = mpdBytes.size - start
+        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            minOf(available.toLong(), dataSpec.length).toInt()
+        } else {
+            available
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining.toLong()
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining <= 0) return C.RESULT_END_OF_INPUT
+        val toRead = minOf(length, bytesRemaining)
+        System.arraycopy(mpdBytes, readPosition, buffer, offset, toRead)
+        readPosition += toRead
+        bytesRemaining -= toRead
+        bytesTransferred(toRead)
+        return toRead
+    }
+
+    override fun getUri(): Uri? = uri
+
+    override fun close() {
+        uri = null
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
 }

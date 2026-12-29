@@ -2,6 +2,7 @@ package com.cleantuber.app.data.network
 
 import android.util.Log
 import android.os.Build
+import com.cleantuber.app.BuildConfig
 import com.cleantuber.app.data.auth.AuthManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -139,42 +140,271 @@ class InnerTubeService(
     /**
      * Multi-client InnerTube /player fallback that skips [excludedClients], logs playabilityStatus
      * and HTTP failures, accepts muxed/adaptive/HLS/DASH manifests, and bounds total latency.
+     * Keeps ANDROID_VR #1 for VOD.
      */
     suspend fun playerJsonWithClient(
         videoId: String,
         excludedClients: Set<String> = emptySet()
+    ): PlayerApiResult = playerJsonWithClientInternal(
+        videoId = videoId,
+        excludedClients = excludedClients,
+        requireDashManifest = false
+    )
+
+    /**
+     * Dedicated live DASH (.mpd) probe:
+     * - ONLY stops and succeeds when streamingData.dashManifestUrl is non-blank (dash=true).
+     * - Clients returning status=OK with hls=true/dash=false (e.g. VISIONOS/IOS) are skipped
+     *   after keeping their HLS url as a fallback, so we continue probing for a real DASH .mpd.
+     * - Uses a web-first client order (pushes VISIONOS/IOS to the end).
+     * - Attaches web auth headers (Cookie/SAPISIDHASH) ONLY to web clients (WEB, MWEB,
+     *   WEB_EMBEDDED_PLAYER, TVHTML5_SIMPLY_EMBEDDED_PLAYER) when logged in; NEVER to
+     *   ANDROID_VR / VISIONOS / IOS.
+     */
+    suspend fun probeLiveDashManifest(
+        videoId: String,
+        excludedClients: Set<String> = emptySet()
+    ): PlayerApiResult = playerJsonWithClientInternal(
+        videoId = videoId,
+        excludedClients = excludedClients,
+        requireDashManifest = true
+    )
+
+    data class LiveHeadInfo(
+        val headSeq: Long,
+        val headTimeMs: Long,
+        val serverNowMs: Long
+    )
+
+    /**
+     * Dedicated live adaptive-format extraction:
+     * Queries IOS -> ANDROID -> VISIONOS (never touching VOD client order) to obtain
+     * full-resolution live adaptiveFormats (up to 1440p60 / 2160p60) that accept `&sq=<N>`.
+     * VISIONOS is placed last because YouTube enforces poToken 403s on VISIONOS first.
+     */
+    suspend fun probeLiveAdaptiveFormats(
+        videoId: String,
+        excludedClients: Set<String> = emptySet()
+    ): PlayerApiResult = playerJsonWithClientInternal(
+        videoId = videoId,
+        excludedClients = excludedClients,
+        requireDashManifest = false,
+        liveAdaptiveOrder = true
+    )
+
+    /**
+     * Fetches a tiny 1-byte Range request on a live adaptiveFormat URL to read `X-Head-Seqnum`,
+     * `X-Head-Time-Millis`, and server `Date`. Optionally verifies an actual `&sq=` segment
+     * so clients that pass `Range: 0-0` but 403 on `&sq=` are rejected immediately.
+     */
+    suspend fun probeLiveHeadInfo(
+        url: String,
+        clientName: String,
+        videoUrlToVerify: String? = null
+    ): LiveHeadInfo? = withContext(Dispatchers.IO) {
+        val cleanClient = clientName.trim().uppercase()
+            .removePrefix("INNERTUBE:")
+            .removePrefix("IT:")
+        val userAgent = DownloaderImpl.getPlayerUserAgent(cleanClient) ?: when (cleanClient) {
+            "VISIONOS" -> "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; VN)"
+            "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+            "ANDROID" -> "com.google.android.youtube/$INNERTUBE_ANDROID_CLIENT_VERSION (Linux; U; Android ${Build.VERSION.RELEASE}; vi_VN; ${Build.MODEL} Build/${Build.ID})"
+            else -> DownloaderImpl.USER_AGENT
+        }
+        val probeClient = downloader.okHttpClient.newBuilder()
+            .callTimeout(3_500L, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Range", "bytes=0-0")
+            .header("Accept-Encoding", "identity")
+            .get()
+            .build()
+        runCatching {
+            val info = probeClient.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG_PLAYER, "LIVE_HEAD_PROBE HTTP=${response.code} client=$cleanClient")
+                    return@use null
+                }
+                val headSeq = response.header("X-Head-Seqnum")?.toLongOrNull() ?: return@use null
+                val headTimeMs = response.header("X-Head-Time-Millis")?.toLongOrNull()
+                    ?: response.header("X-Head-Time-Sec")?.toLongOrNull()?.times(1_000L)
+                    ?: 0L
+                val serverNowMs = response.headers.getDate("Date")?.time ?: System.currentTimeMillis()
+                LiveHeadInfo(headSeq = headSeq, headTimeMs = headTimeMs, serverNowMs = serverNowMs)
+            } ?: return@runCatching null
+
+            // Verify real `&sq=` segment access on audio & video (tiny Range header to save bandwidth).
+            val testSeq = (info.headSeq - 2L).coerceAtLeast(0L)
+            val urlsToCheck = buildList {
+                add("audio" to url)
+                if (!videoUrlToVerify.isNullOrBlank()) add("video" to videoUrlToVerify)
+            }
+            for ((kind, baseUrl) in urlsToCheck) {
+                val sep = if (baseUrl.contains("?")) "&" else "?"
+                val segReq = Request.Builder()
+                    .url("$baseUrl${sep}sq=$testSeq")
+                    .header("User-Agent", userAgent)
+                    .header("Range", "bytes=0-0")
+                    .header("Accept-Encoding", "identity")
+                    .get()
+                    .build()
+                val segOk = probeClient.newCall(segReq).execute().use { segResp ->
+                    if (!segResp.isSuccessful) {
+                        Log.w(TAG_PLAYER, "LIVE_HEAD_PROBE sq_verify FAIL kind=$kind sq=$testSeq HTTP=${segResp.code} client=$cleanClient")
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (!segOk) return@runCatching null
+            }
+
+            Log.d(
+                TAG_PLAYER,
+                "LIVE_HEAD_PROBE OK client=$cleanClient headSeq=${info.headSeq} verifiedSq=$testSeq " +
+                    "headTimeMs=${info.headTimeMs} serverNowMs=${info.serverNowMs}"
+            )
+            info
+        }.onFailure { err ->
+            Log.w(TAG_PLAYER, "LIVE_HEAD_PROBE ERR client=$cleanClient: ${err.message}")
+        }.getOrNull()
+    }
+
+    /**
+     * Fetches a fresh `/youtubei/v1/player` response and extracts `itag -> url` map from
+     * `formats` + `adaptiveFormats` (trying [preferredClient] first so container/codec stay
+     * identical, then rotating through compatible clients).
+     * Intended for seamless inline HTTP 403 `ei` refresh inside `YouTubeOkHttpDataSource`.
+     */
+    fun refreshItagUrlsBlocking(
+        videoId: String,
+        preferredClient: String?,
+        isLive: Boolean
+    ): Pair<String, Map<Int, String>>? {
+        if (videoId.isBlank()) return null
+        val cleanPreferred = preferredClient?.trim()?.uppercase()
+            ?.removePrefix("INNERTUBE:")
+            ?.removePrefix("IT:")
+            ?.removePrefix("NEWPIPE:")
+            ?.takeIf { it.isNotBlank() && it != "UNKNOWN" && it != "NEWPIPE" }
+
+        val candidateClients = buildList {
+            if (cleanPreferred != null) add(cleanPreferred)
+            if (isLive) {
+                add("IOS")
+                add("ANDROID")
+                add("VISIONOS")
+            } else {
+                add("ANDROID_VR")
+                add("IOS")
+                add("ANDROID")
+                add("VISIONOS")
+            }
+        }.distinct()
+
+        for (clientName in candidateClients) {
+            val result = runCatching {
+                kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                    playerJsonWithClientInternal(
+                        videoId = videoId,
+                        excludedClients = emptySet(),
+                        requireDashManifest = false,
+                        liveAdaptiveOrder = isLive,
+                        onlyClientName = clientName
+                    )
+                }
+            }.getOrNull() ?: continue
+
+            val streaming = result.json.optJSONObject("streamingData") ?: continue
+            val urlMap = HashMap<Int, String>()
+            for (arrayKey in listOf("formats", "adaptiveFormats")) {
+                val arr = streaming.optJSONArray(arrayKey) ?: continue
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val itag = obj.optInt("itag", 0)
+                    val url = obj.optString("url")
+                    if (itag > 0 && (url.startsWith("https://") || url.startsWith("http://"))) {
+                        urlMap[itag] = url
+                    }
+                }
+            }
+            if (urlMap.isNotEmpty()) {
+                return result.clientName to urlMap
+            }
+        }
+        return null
+    }
+
+    private suspend fun playerJsonWithClientInternal(
+        videoId: String,
+        excludedClients: Set<String>,
+        requireDashManifest: Boolean,
+        liveAdaptiveOrder: Boolean = false,
+        onlyClientName: String? = null
     ): PlayerApiResult = withContext(Dispatchers.IO) {
         require(videoId.isNotBlank()) { "Thiếu mã video YouTube." }
         data class PlayerClient(val name: String, val version: String, val headerId: String)
-        val allClients = listOf(
-            PlayerClient("ANDROID_VR", "1.60.19", "28"),
-            PlayerClient("VISIONOS", "1.04", "101"),
-            PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85"),
-            PlayerClient("WEB_EMBEDDED_PLAYER", INNERTUBE_WEB_CLIENT_VERSION, "56"),
-            PlayerClient("ANDROID", INNERTUBE_ANDROID_CLIENT_VERSION, "3"),
-            PlayerClient("MWEB", INNERTUBE_WEB_CLIENT_VERSION, "2"),
-            PlayerClient("WEB", INNERTUBE_WEB_CLIENT_VERSION, "1"),
-            PlayerClient("IOS", "20.10.4", "5")
-        )
+        val allClients = when {
+            liveAdaptiveOrder -> listOf(
+                PlayerClient("IOS", "20.10.4", "5"),
+                PlayerClient("ANDROID", INNERTUBE_ANDROID_CLIENT_VERSION, "3"),
+                PlayerClient("VISIONOS", "1.04", "101")
+            )
+            requireDashManifest -> listOf(
+                PlayerClient("IOS", "20.10.4", "5"),
+                PlayerClient("ANDROID", INNERTUBE_ANDROID_CLIENT_VERSION, "3"),
+                PlayerClient("VISIONOS", "1.04", "101"),
+                PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85"),
+                PlayerClient("ANDROID_VR", "1.60.19", "28"),
+                PlayerClient("WEB_EMBEDDED_PLAYER", INNERTUBE_WEB_CLIENT_VERSION, "56"),
+                PlayerClient("MWEB", INNERTUBE_WEB_CLIENT_VERSION, "2"),
+                PlayerClient("WEB", INNERTUBE_WEB_CLIENT_VERSION, "1")
+            )
+            else -> listOf(
+                // VOD order unchanged: ANDROID_VR stays #1.
+                PlayerClient("ANDROID_VR", "1.60.19", "28"),
+                PlayerClient("VISIONOS", "1.04", "101"),
+                PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85"),
+                PlayerClient("WEB_EMBEDDED_PLAYER", INNERTUBE_WEB_CLIENT_VERSION, "56"),
+                PlayerClient("ANDROID", INNERTUBE_ANDROID_CLIENT_VERSION, "3"),
+                PlayerClient("MWEB", INNERTUBE_WEB_CLIENT_VERSION, "2"),
+                PlayerClient("WEB", INNERTUBE_WEB_CLIENT_VERSION, "1"),
+                PlayerClient("IOS", "20.10.4", "5")
+            )
+        }
         val excludedUpper = excludedClients.map { it.uppercase() }.toSet()
         // Respect namespaced exclusions: NEWPIPE:VISIONOS must NOT block IT:VISIONOS.
-        val clients = allClients.filterNot { client ->
+        val filteredClients = allClients.filterNot { client ->
             val raw = client.name.uppercase()
             raw in excludedUpper || "IT:$raw" in excludedUpper || "INNERTUBE:$raw" in excludedUpper
+        }
+        val clients = if (!onlyClientName.isNullOrBlank()) {
+            filteredClients.filter { it.name.equals(onlyClientName, ignoreCase = true) }
+        } else {
+            filteredClients
         }
         if (clients.isEmpty()) {
             throw IllegalStateException("Đã thử tất cả client dự phòng nhưng không lấy được luồng phát.")
         }
 
         val startedAtNs = System.nanoTime()
+        val budgetMs = if (requireDashManifest) LIVE_DASH_PROBE_BUDGET_MS else PLAYER_FALLBACK_BUDGET_MS
         var last: Exception? = null
         var lastPlayabilitySummary = ""
+        var bestHlsOnlyResult: PlayerApiResult? = null
         for (client in clients) {
             val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
-            if (elapsedMs >= PLAYER_FALLBACK_BUDGET_MS) {
-                Log.w(TAG_PLAYER, "player fallback budget exhausted (${elapsedMs}ms) for videoId=$videoId")
+            if (elapsedMs >= budgetMs) {
+                Log.w(TAG_PLAYER, "player fallback budget exhausted (${elapsedMs}ms, requireDash=$requireDashManifest) for videoId=$videoId")
                 break
             }
+            val isWebFamilyClient = client.name == "WEB" ||
+                client.name == "MWEB" ||
+                client.name == "WEB_EMBEDDED_PLAYER" ||
+                client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER"
+            val attachWebAuth = isWebFamilyClient && authManager.hasValidSession()
             val visionOsVisitorData = if (client.name == "VISIONOS") fetchVisionOsVisitorData() else null
             val body = JSONObject().apply {
                 put("videoId", videoId)
@@ -240,7 +470,7 @@ class InnerTubeService(
                 "MWEB" -> "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 else -> DownloaderImpl.USER_AGENT
             }
-            DownloaderImpl.registerPlayerClientUserAgent(client.name, clientUserAgent)
+            DownloaderImpl.registerPlayerClientUserAgent(client.name, clientUserAgent, updateLatest = false)
             val request = Request.Builder()
                 .url(PLAYER_URL)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
@@ -258,14 +488,20 @@ class InnerTubeService(
                     }
                     when {
                         client.name == "MWEB" -> {
+                            if (attachWebAuth) {
+                                authManager.buildInnerTubeAuthHeaders().forEach { (key, value) -> header(key, value) }
+                            }
                             header("Origin", "https://m.youtube.com")
                             header("Referer", "https://m.youtube.com/watch?v=$videoId")
                         }
                         client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> {
+                            if (attachWebAuth) {
+                                authManager.buildInnerTubeAuthHeaders().forEach { (key, value) -> header(key, value) }
+                            }
                             header("Origin", AuthManager.YOUTUBE_ORIGIN)
                             header("Referer", "${AuthManager.YOUTUBE_ORIGIN}/embed/$videoId")
                         }
-                        client.name.startsWith("WEB") && authManager.hasValidSession() -> {
+                        client.name.startsWith("WEB") && attachWebAuth -> {
                             authManager.buildInnerTubeAuthHeaders().forEach { (key, value) -> header(key, value) }
                         }
                         client.name.startsWith("WEB") -> {
@@ -330,13 +566,28 @@ class InnerTubeService(
                         }
                         var hasAdaptiveVideoUrl = false
                         var hasAdaptiveAudioUrl = false
+                        var discreteVideoCount = 0
+                        var maxDiscreteW = 0
+                        var maxDiscreteH = 0
+                        var maxDiscreteFps = 0
                         if (adaptive != null) {
                             for (index in 0 until adaptive.length()) {
                                 val item = adaptive.optJSONObject(index) ?: continue
                                 val mime = item.optString("mimeType")
                                 val hasHttpUrl = item.optString("url").startsWith("http")
                                 if (!hasHttpUrl) continue
-                                if (mime.startsWith("video/")) hasAdaptiveVideoUrl = true
+                                if (mime.startsWith("video/")) {
+                                    hasAdaptiveVideoUrl = true
+                                    discreteVideoCount++
+                                    val w = item.optInt("width", 0)
+                                    val h = item.optInt("height", 0)
+                                    val f = item.optInt("fps", 0)
+                                    if (h > maxDiscreteH || (h == maxDiscreteH && f > maxDiscreteFps)) {
+                                        maxDiscreteW = w
+                                        maxDiscreteH = h
+                                        maxDiscreteFps = f
+                                    }
+                                }
                                 if (mime.startsWith("audio/")) hasAdaptiveAudioUrl = true
                             }
                         }
@@ -347,25 +598,57 @@ class InnerTubeService(
                             hasHlsManifest ||
                             hasDashManifest
 
+                        if (requireDashManifest && BuildConfig.DEBUG) {
+                            val maxDesc = if (maxDiscreteH > 0) "${maxDiscreteW}x${maxDiscreteH}@${maxDiscreteFps}" else "-"
+                            Log.d(
+                                TAG_PLAYER,
+                                "LIVE_DASH_PROBE videoId=$videoId client=${client.name} auth=$attachWebAuth " +
+                                    "status=$status dash=$hasDashManifest hls=$hasHlsManifest " +
+                                    "discrete=$discreteVideoCount maxDiscrete=$maxDesc"
+                            )
+                        }
+
                         val summary = "status=$status reason=${reason.ifBlank { "-" }} subreason=${subreason.ifBlank { "-" }} " +
                             "muxed=$hasMuxedUrl adaptiveV=$hasAdaptiveVideoUrl adaptiveA=$hasAdaptiveAudioUrl " +
                             "hls=$hasHlsManifest dash=$hasDashManifest"
                         if (status == "OK" && isPlayable) {
-                            Log.d(TAG_PLAYER, "player fallback SUCCESS videoId=$videoId client=${client.name} $summary")
-                            return@withContext PlayerApiResult(json, client.name)
+                            if (liveAdaptiveOrder && !(hasAdaptiveVideoUrl && hasAdaptiveAudioUrl)) {
+                                last = IllegalStateException("Client ${client.name} returned OK without live adaptiveFormats.")
+                            } else if (requireDashManifest && !hasDashManifest) {
+                                // Keep first valid HLS-only result as backup and keep probing for real DASH .mpd!
+                                if (hasHlsManifest && bestHlsOnlyResult == null) {
+                                    bestHlsOnlyResult = PlayerApiResult(json, client.name)
+                                }
+                                last = IllegalStateException("Client ${client.name} returned OK without dashManifestUrl.")
+                            } else {
+                                Log.d(TAG_PLAYER, "player fallback SUCCESS videoId=$videoId client=${client.name} auth=$attachWebAuth $summary")
+                                return@withContext PlayerApiResult(json, client.name)
+                            }
+                        } else {
+                            lastPlayabilitySummary = "$status ${reason.ifBlank { subreason }}".trim()
+                            Log.w(TAG_PLAYER, "player fallback REJECTED videoId=$videoId client=${client.name} HTTP=${response.code} $summary")
+                            last = IllegalStateException(
+                                "Client ${client.name} ($lastPlayabilitySummary) không trả về luồng phát khả dụng."
+                            )
                         }
-                        lastPlayabilitySummary = "$status ${reason.ifBlank { subreason }}".trim()
-                        Log.w(TAG_PLAYER, "player fallback REJECTED videoId=$videoId client=${client.name} HTTP=${response.code} $summary")
-                        last = IllegalStateException(
-                            "Client ${client.name} ($lastPlayabilitySummary) không trả về luồng phát khả dụng."
-                        )
                     }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException || error is MadeForKidsException) throw error
+                if (requireDashManifest && BuildConfig.DEBUG) {
+                    Log.w(
+                        TAG_PLAYER,
+                        "LIVE_DASH_PROBE videoId=$videoId client=${client.name} auth=$attachWebAuth " +
+                            "status=ERROR dash=false hls=false discrete=0 maxDiscrete=- err=${error.javaClass.simpleName}: ${error.message}"
+                    )
+                }
                 Log.w(TAG_PLAYER, "player fallback ERROR videoId=$videoId client=${client.name} err=${error.javaClass.simpleName}: ${error.message}")
                 last = error
             }
+        }
+        if (requireDashManifest && bestHlsOnlyResult != null) {
+            Log.w(TAG_PLAYER, "LIVE_DASH_PROBE finished without DASH for videoId=$videoId; returning HLS fallback client=${bestHlsOnlyResult!!.clientName}")
+            return@withContext bestHlsOnlyResult!!
         }
         throw last ?: IllegalStateException(
             if (lastPlayabilitySummary.isNotBlank()) "Không lấy được luồng phát ($lastPlayabilitySummary)."
@@ -652,6 +935,7 @@ class InnerTubeService(
         private const val TAG_PLAYER = "CleanTuberPlayer"
         private const val PLAYER_CLIENT_TIMEOUT_MS = 3_000L
         private const val PLAYER_FALLBACK_BUDGET_MS = 7_500L
+        private const val LIVE_DASH_PROBE_BUDGET_MS = 12_000L
         private const val INNERTUBE_WEB_CLIENT_VERSION = "2.20250101.00.00"
         private const val INNERTUBE_ANDROID_CLIENT_VERSION = "20.10.38"
         private const val BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"

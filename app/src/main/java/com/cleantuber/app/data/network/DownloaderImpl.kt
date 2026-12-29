@@ -190,11 +190,17 @@ class DownloaderImpl private constructor(
             return playerClientUserAgents[key]
         }
 
-        fun registerPlayerClientUserAgent(clientName: String, userAgent: String) {
+        fun registerPlayerClientUserAgent(
+            clientName: String,
+            userAgent: String,
+            updateLatest: Boolean = true
+        ) {
             val key = clientName.uppercase().takeIf { it.isNotBlank() } ?: return
             if (userAgent.isNotBlank()) {
                 playerClientUserAgents[key] = userAgent
-                latestPlayerUserAgent = userAgent
+                if (updateLatest) {
+                    latestPlayerUserAgent = userAgent
+                }
             }
         }
 

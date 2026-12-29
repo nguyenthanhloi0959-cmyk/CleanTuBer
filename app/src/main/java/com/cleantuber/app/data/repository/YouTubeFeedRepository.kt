@@ -580,6 +580,9 @@ class YouTubeFeedRepository(
             ?.takeUnless { it.contains(Regex("[0-9]")) && it.contains(Regex("view|lượt xem|đang xem|watching", RegexOption.IGNORE_CASE)) }
             .orEmpty()
         val ownerEndpoint = findObject(metadata, "browseEndpoint")
+            ?.takeIf { it.optString("browseId").startsWith("UC") }
+            ?: findObject(lockup, "browseEndpoint")
+                ?.takeIf { it.optString("browseId").startsWith("UC") }
         val channelBrowseId = ownerEndpoint?.optString("browseId")?.takeIf { it.startsWith("UC") }.orEmpty()
         val avatar = sequenceOf(metadata, lockup)
             .filterNotNull()
@@ -683,7 +686,8 @@ class YouTubeFeedRepository(
         val liveStatus = findObject(obj, "thumbnailOverlayTimeStatusRenderer")
         val liveStatusStyle = liveStatus?.optString("style").orEmpty()
         val liveStatusText = extractPreferredText(liveStatus?.opt("text"))
-        val activeLiveBadge = hasBadgeStyle(obj.optJSONArray("badges"), "BADGE_STYLE_TYPE_LIVE_NOW")
+        val activeLiveBadge = hasBadgeStyle(obj.optJSONArray("badges"), "BADGE_STYLE_TYPE_LIVE_NOW") ||
+            hasLiveOverlayBadge(obj)
         val liveViewerCount = viewCountText.contains("đang xem", ignoreCase = true) ||
             viewCountText.contains("watching", ignoreCase = true)
         val liveOverlay = liveStatusStyle.equals("LIVE", ignoreCase = true) ||
@@ -928,17 +932,31 @@ class YouTubeFeedRepository(
     }
 
     private fun hasLiveOverlayBadge(root: Any?): Boolean {
+        val liveWordRegex = Regex("""\bLIVE\b""", RegexOption.IGNORE_CASE)
+        fun isLiveText(raw: String): Boolean {
+            val upper = raw.trim().uppercase()
+            if (upper.isBlank()) return false
+            if (upper.contains("ĐÃ PHÁT TRỰC TIẾP") || upper.contains("STREAMED")) return false
+            return upper == "LIVE" ||
+                liveWordRegex.containsMatchIn(upper) ||
+                upper.contains("TRỰC TIẾP")
+        }
         fun visit(node: Any?): Boolean = when (node) {
             is JSONObject -> {
                 node.optJSONObject("thumbnailBadgeViewModel")?.let { badge ->
                     val style = badge.optString("badgeStyle").uppercase()
-                    val text = extractPreferredText(badge.opt("text")).uppercase()
-                    if (style.contains("LIVE") || text == "LIVE" || text == "TRỰC TIẾP") return true
+                    val text = extractPreferredText(badge.opt("text"))
+                    if (style.contains("LIVE") || isLiveText(text)) return true
                 }
                 node.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.let { status ->
                     val style = status.optString("style").uppercase()
-                    val text = extractPreferredText(status.opt("text")).uppercase()
-                    if (style == "LIVE" || text == "LIVE" || text == "TRỰC TIẾP") return true
+                    val text = extractPreferredText(status.opt("text"))
+                    if (style == "LIVE" || isLiveText(text)) return true
+                }
+                node.optJSONObject("metadataBadgeRenderer")?.let { badge ->
+                    val style = badge.optString("style").uppercase()
+                    val label = badge.optString("label")
+                    if (style == "BADGE_STYLE_TYPE_LIVE_NOW" || isLiveText(label)) return true
                 }
                 node.keys().asSequence().any { visit(node.opt(it)) }
             }
@@ -971,8 +989,10 @@ class YouTubeFeedRepository(
     }
 
     private fun sortSubscriptionVideos(videos: List<FeedVideoItem>): List<FeedVideoItem> {
-        val dated = videos.filter { it.publishedAtMillis > 0L }.sortedByDescending { it.publishedAtMillis }
-        val queues = videos.filter { it.publishedAtMillis <= 0L }
+        val live = videos.filter { it.isLive }
+        val nonLive = videos.filterNot { it.isLive }
+        val dated = nonLive.filter { it.publishedAtMillis > 0L }.sortedByDescending { it.publishedAtMillis }
+        val queues = nonLive.filter { it.publishedAtMillis <= 0L }
             .groupBy { it.channelBrowseId.ifBlank { it.channelName.ifBlank { it.id } } }
             .mapValues { it.value.toMutableList() }
             .toMutableMap()
@@ -985,7 +1005,7 @@ class YouTubeFeedRepository(
                 if (queue.isEmpty()) iterator.remove()
             }
         }
-        return dated + interleaved
+        return live + dated + interleaved
     }
 
     /** Keep each channel's own order while preventing one large source from dominating Home. */
@@ -1232,24 +1252,6 @@ class YouTubeFeedRepository(
         else -> ""
     }
 
-    private fun recencyAgeSeconds(publishedText: String, isLive: Boolean): Long {
-        if (isLive) return 0L
-        val match = Regex("(\\d+)\\s*(giây|phút|giờ|ngày|tuần|tháng|năm|seconds?|minutes?|hours?|days?|weeks?|months?|years?)", RegexOption.IGNORE_CASE)
-            .find(publishedText) ?: return Long.MAX_VALUE
-        val amount = match.groupValues[1].toLongOrNull() ?: return Long.MAX_VALUE
-        val unit = match.groupValues[2].lowercase()
-        val multiplier = when {
-            unit.startsWith("giây") || unit.startsWith("second") -> 1L
-            unit.startsWith("phút") || unit.startsWith("minute") -> 60L
-            unit.startsWith("giờ") || unit.startsWith("hour") -> 3_600L
-            unit.startsWith("ngày") || unit.startsWith("day") -> 86_400L
-            unit.startsWith("tuần") || unit.startsWith("week") -> 604_800L
-            unit.startsWith("tháng") || unit.startsWith("month") -> 2_592_000L
-            else -> 31_536_000L
-        }
-        return amount * multiplier
-    }
-
     private fun findWatchedPercent(overlays: JSONArray?): Long {
         if (overlays == null) return 0L
         for (index in 0 until overlays.length()) {
@@ -1334,6 +1336,24 @@ class YouTubeFeedRepository(
                 else -> 31_536_000_000L
             }
             return (System.currentTimeMillis() - amount * multiplier).coerceAtLeast(0L)
+        }
+
+        fun recencyAgeSeconds(publishedText: String, isLive: Boolean): Long {
+            if (isLive) return 0L
+            val match = Regex("(\\d+)\\s*(giây|phút|giờ|ngày|tuần|tháng|năm|seconds?|minutes?|hours?|days?|weeks?|months?|years?)", RegexOption.IGNORE_CASE)
+                .find(publishedText) ?: return Long.MAX_VALUE
+            val amount = match.groupValues[1].toLongOrNull() ?: return Long.MAX_VALUE
+            val unit = match.groupValues[2].lowercase()
+            val multiplier = when {
+                unit.startsWith("giây") || unit.startsWith("second") -> 1L
+                unit.startsWith("phút") || unit.startsWith("minute") -> 60L
+                unit.startsWith("giờ") || unit.startsWith("hour") -> 3_600L
+                unit.startsWith("ngày") || unit.startsWith("day") -> 86_400L
+                unit.startsWith("tuần") || unit.startsWith("week") -> 604_800L
+                unit.startsWith("tháng") || unit.startsWith("month") -> 2_592_000L
+                else -> 31_536_000L
+            }
+            return amount * multiplier
         }
 
         fun formatPublishedTime(value: String, publishedAtMillis: Long = 0L): String {
